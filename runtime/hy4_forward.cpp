@@ -634,11 +634,11 @@ bool Model::RouterToBf16(std::string* error) {
     if (!w || w.type != HY4_TYPE_F32)
       continue;
     const std::uint64_t count = w.dims[0] * w.dims[1];
-    if (count > tmp_count) {
+    if (count != tmp_count) {
       if (tmp)
         (void)hipFree(tmp);
       tmp = nullptr;
-      if (hipMalloc(&tmp, count * sizeof(std::uint16_t)) != hipSuccess)
+      if (gufo::hip::AllocateDevice(&tmp, count * sizeof(*tmp)) != hipSuccess)
         return Fail(error, "hy4: router conversion failed");
       tmp_count = count;
     }
@@ -651,12 +651,18 @@ bool Model::RouterToBf16(std::string* error) {
       return Fail(error, "hy4: router conversion failed");
     if (flag)
       continue;
-    // The BF16 rows take the first half of the tensor's own allocation.
-    if (hipMemcpyAsync(const_cast<void*>(w.data), tmp,
-                       count * sizeof(std::uint16_t), hipMemcpyDeviceToDevice,
-                       stream_) != hipSuccess)
-      return Fail(error, "hy4: router conversion failed");
+    // Keep the verified conversion instead of copying it back into an
+    // allocation twice its size. An inexact router retains its F32 owner.
+    const auto owner =
+        std::find(allocations_.begin(), allocations_.end(), w.data);
+    if (owner == allocations_.end() || hipFree(*owner) != hipSuccess)
+      return Fail(error, "hy4: router replacement failed");
+    *owner = tmp;
+    w.data = tmp;
     w.type = HY4_TYPE_BF16;
+    resident_bytes_ -= count * (sizeof(float) - sizeof(*tmp));
+    tmp = nullptr;
+    tmp_count = 0;
     ++converted;
   }
   if (hipStreamSynchronize(stream_) != hipSuccess)
