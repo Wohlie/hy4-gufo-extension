@@ -3319,6 +3319,14 @@ constexpr uint32_t kMlaPvTiles = kMlaDv / kMlaSplit / 16;  // 8
 using MlaHalf16 =
     __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using MlaFloat8 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+using MlaFloat4 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
+
+// A softmax lane owns four consecutive keys in each aligned LDS plane.
+__device__ __forceinline__ MlaFloat4 MlaLoad4(const float* p) {
+  MlaFloat4 v;
+  __builtin_memcpy(&v, __builtin_assume_aligned(p, 16), sizeof(v));
+  return v;
+}
 
 __device__ __forceinline__ MlaFloat8 MlaWmma(MlaHalf16 a, MlaHalf16 b,
                                              MlaFloat8 c) {
@@ -3355,7 +3363,7 @@ __global__ void __launch_bounds__(32 * kMlaWaves)
                float scale, _Float16* out, uint32_t heads) {
   __shared__ __align__(16) _Float16 kt[kMlaTile * kMlaKtPitch];
   __shared__ __align__(16) _Float16 probs[kMlaHeads * kMlaProbPitch];
-  __shared__ float part[kMlaSplit][kMlaHeads][kMlaTile];
+  __shared__ __align__(16) float part[kMlaSplit][kMlaHeads][kMlaTile];
   __shared__ int32_t rows[kMlaTile];
   __shared__ float m_s[kMlaHeads], l_s[kMlaHeads], alpha_s[kMlaHeads];
 
@@ -3456,15 +3464,18 @@ __global__ void __launch_bounds__(32 * kMlaWaves)
       const uint32_t h = tid / kLanes;
       const uint32_t k0 = tid % kLanes * kKeys;
       const float m_old = m_s[h];
+      static_assert(kKeys == 4);
+      MlaFloat4 dots[kMlaSplit];
+#pragma unroll
+      for (uint32_t p = 0; p < kMlaSplit; ++p)
+        dots[p] = MlaLoad4(&part[p][h][k0]);
       float x[kKeys];
       float mx = m_old;
 #pragma unroll
       for (uint32_t k = 0; k < kKeys; ++k) {
         float v = -INFINITY;
         if (rows[k0 + k] >= 0)
-          v = (part[0][h][k0 + k] + part[1][h][k0 + k] + part[2][h][k0 + k] +
-               part[3][h][k0 + k]) *
-              scale;
+          v = (dots[0][k] + dots[1][k] + dots[2][k] + dots[3][k]) * scale;
         x[k] = v;
         mx = fmaxf(mx, v);
       }
@@ -3560,7 +3571,7 @@ __global__ void __launch_bounds__(512)
   constexpr uint32_t kGroups = (kVecLoads + kThreads - 1) / kThreads;  // 5
   __shared__ __align__(16) _Float16 kt[kMlaTile * kMlaKtPitch];
   __shared__ __align__(16) _Float16 probs[kQ * kMlaProbPitch];
-  __shared__ float part[kMlaSplit][kQ][16];
+  __shared__ __align__(16) float part[kMlaSplit][kQ][16];
   __shared__ int32_t rows[kMlaTile];
   __shared__ float m_s[kQ], l_s[kQ], alpha_s[kQ];
 
@@ -3678,6 +3689,10 @@ __global__ void __launch_bounds__(512)
       __syncthreads();
       if ((kl >> 2) == b) {
         const uint32_t base_k = (kl & 3) * 4;
+        MlaFloat4 dots[kMlaSplit];
+#pragma unroll
+        for (uint32_t p = 0; p < kMlaSplit; ++p)
+          dots[p] = MlaLoad4(&part[p][qi][base_k]);
 #pragma unroll
         for (uint32_t kk = 0; kk < 4; ++kk) {
           const uint32_t kidx = base_k + kk;
@@ -3686,10 +3701,10 @@ __global__ void __launch_bounds__(512)
             const int32_t kpos = k_base0 + (int32_t)(j0 + b * 16 + kidx);
             valid = kpos >= my_lo && kpos <= my_p;
           }
-          x[kk] = valid ? (part[0][qi][kidx] + part[1][qi][kidx] +
-                           part[2][qi][kidx] + part[3][qi][kidx]) *
-                              scale
-                        : -INFINITY;
+          x[kk] =
+              valid ? (dots[0][kk] + dots[1][kk] + dots[2][kk] + dots[3][kk]) *
+                          scale
+                    : -INFINITY;
         }
       }
       if (b == 0)
