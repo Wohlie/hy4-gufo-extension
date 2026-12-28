@@ -79,6 +79,8 @@ struct Model::Scratch {
   // FFN.
   float* ffn_a = nullptr;   // [chunk * used][max(n_ff_dense, n_ff_exp)]
   float* ffn_b = nullptr;
+  std::size_t ffn_b_resident = 0;  // floats backed even for a narrow pass
+  std::size_t ffn_b_capacity = 0;
   float* ffn_c = nullptr;
   float* latent = nullptr;  // [chunk][n_latent]
   float* logits_r = nullptr;  // [chunk][n_expert]
