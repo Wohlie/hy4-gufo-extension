@@ -487,14 +487,13 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
           [&](std::size_t n) { return std::size_t{n} * 2 * c.idx_dim; }) &&
       Dev(&s.iq,
           [&](std::size_t n) {
-            return std::size_t{n} * c.idx_heads * c.idx_dim;
+            return n * std::max<std::size_t>(
+                           std::size_t{c.idx_heads} * c.idx_dim, c.n_latent);
           }) &&
       Dev(&s.iw, [&](std::size_t n) { return std::size_t{n} * c.idx_heads; }) &&
       Dev(&s.ffn_a, [&](std::size_t n) { return ffn(n); }) &&
       Dev(&s.ffn_b, [&](std::size_t n) { return ffn(n); }) &&
       Dev(&s.ffn_c, [&](std::size_t n) { return ffn(n); }) &&
-      Dev(&s.latent,
-          [&](std::size_t n) { return std::size_t{n} * c.n_latent; }) &&
       Dev(&s.logits_r,
           [&](std::size_t n) { return std::size_t{n} * c.n_expert; }) &&
       Dev(&s.ids,
@@ -504,12 +503,14 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
       HostAlloc(&s.route_plan_host, plan(n), owned) &&
       Dev(&s.route_w,
           [&](std::size_t n) { return std::size_t{n} * c.n_expert_used; }) &&
-      Dev(&s.moe, [&](std::size_t n) { return std::size_t{n} * c.n_latent; }) &&
       Dev(&s.shared,
           [&](std::size_t n) { return std::size_t{n} * c.n_embd; }) &&
       Dev(&s.logits, [&](std::size_t n) {
         return std::min<std::size_t>(n, kVecMax) * c.n_vocab;
       });
+  // The indexer finishes before routing. All routed experts finish
+  // reading their latent input before their outputs are reduced.
+  s.latent = s.moe = s.iq;
   s.attn_work_floats = hy4_mla_attention_work(kVecMax, hmax, c.idx_top_k);
   return ok &&
          Dev(&s.attn_work, [&](std::size_t) { return s.attn_work_floats; });
