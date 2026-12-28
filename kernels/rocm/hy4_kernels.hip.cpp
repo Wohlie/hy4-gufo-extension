@@ -976,33 +976,24 @@ __device__ __forceinline__ void GemvQ8_0RowsBody(
     const bool odd = bs & 1;
     const uint16_t dh = odd ? (uint16_t)(v[0] >> 16) : (uint16_t)v[0];
     const float d = __half2float(__ushort_as_half(dh));
-    float sum[kCols] = {};
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const uint32_t word =
-          odd ? v[i + 1] : __builtin_amdgcn_alignbit(v[i + 1], v[i], 16);
-      const float q0 = (float)(int8_t)(word);
-      const float q1 = (float)(int8_t)(word >> 8);
-      const float q2 = (float)(int8_t)(word >> 16);
-      const float q3 = (float)(int8_t)(word >> 24);
-#pragma unroll
-      for (uint32_t t = 0; t < kCols; ++t) {
-        if constexpr (kCols > 1)
-          if (t >= nt)
-            break;
-        const float* xp = x + t * x_tok + g * x_grp + bs * 32 + 4 * i;
-        sum[t] = fmaf(q0, xp[0], sum[t]);
-        sum[t] = fmaf(q1, xp[1], sum[t]);
-        sum[t] = fmaf(q2, xp[2], sum[t]);
-        sum[t] = fmaf(q3, xp[3], sum[t]);
-      }
-    }
+    // Finish a token's dot before advancing to the next. This keeps the
+    // active-column test outside the word loop without reordering any FMAs.
 #pragma unroll
     for (uint32_t t = 0; t < kCols; ++t) {
       if constexpr (kCols > 1)
         if (t >= nt)
           break;
-      acc[t] = fmaf(d, sum[t], acc[t]);
+      float sum = 0.0f;
+      const float* xp = x + t * x_tok + g * x_grp + bs * 32;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const uint32_t word =
+            odd ? v[i + 1] : __builtin_amdgcn_alignbit(v[i + 1], v[i], 16);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          sum = fmaf((float)(int8_t)(word >> (8 * j)), xp[4 * i + j], sum);
+      }
+      acc[t] = fmaf(d, sum, acc[t]);
     }
   }
   if constexpr (kWaves > 1) {
