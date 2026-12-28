@@ -635,7 +635,7 @@ __global__ void __launch_bounds__(kWave* kWaves)
               : nullptr;
   float acc[kCols] = {};
   float acc_up[kCols] = {};
-#pragma unroll 2
+#pragma unroll 1
   for (uint32_t blk = 0; blk < blocks_per_row; ++blk) {
     const float* xb = x + blk * 256;
     float wv[32];
