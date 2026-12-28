@@ -315,15 +315,18 @@ public:
                                    std::string* error);
 
   /// Evaluates `tokens` (at most kTapRows) and keeps every one's logits
-  /// (PassLogits) until Keep.
-  [[nodiscard]] bool Verify(std::span<const std::int32_t> tokens, std::string* error);
+  /// (PassLogits) until Keep. If the sampler will read the full rows on the
+  /// host, compute them directly instead of screening for device sampling.
+  [[nodiscard]] bool Verify(std::span<const std::int32_t> tokens,
+                            std::string* error, bool host_logits = false);
   /// Decode passes of several sessions as one pass: each session's tokens
   /// as its own Step (one token) or Verify (more), with the same results;
-  /// at most Model::kVecMax tokens in all.
+  /// at most Model::kVecMax tokens in all. Only a singleton Verify can
+  /// request host logits; joint passes keep their shared device rows.
   [[nodiscard]] static bool DecodeBatch(
       std::span<Session* const> sessions,
-      std::span<const std::span<const std::int32_t>> tokens,
-      std::string* error);
+      std::span<const std::span<const std::int32_t>> tokens, std::string* error,
+      bool host_logits = false);
   /// Logits after token `row` of the last Verify, [n_vocab] on the host.
   [[nodiscard]] std::span<const float> PassLogits(std::uint32_t row) const;
   /// Keeps the first `tokens` (>= 1) tokens of the last Verify and forgets
