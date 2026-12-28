@@ -62,6 +62,7 @@ private:
   bool ReadOne(std::uint64_t row, std::uint8_t* dst,
                std::vector<std::uint8_t>& buf);
   void Worker();
+  void Observe(const Gather& gather);
 
   platform::PlatformFile file_{platform::kInvalidFile};
   bool direct_ = false;
@@ -79,6 +80,10 @@ private:
   std::condition_variable done_;
   std::deque<Job> jobs_;
   std::deque<Job> prefetch_;  // served only while jobs_ is empty
+  std::size_t depth_ = 0;
+  std::size_t busy_ = 0;
+  double full_us_per_row_ = 0;
+  bool sampled_ = false;
   bool stop_ = false;
 };
 
