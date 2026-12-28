@@ -369,6 +369,13 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
         std::size_t{c.n_ff_dense} * rows,
         std::size_t{c.n_expert_used} * rows * std::max(c.n_ff_exp, c.n_latent));
   };
+  // Dev counts floats. Batched attention stores two binary16 values per
+  // float; the separate decode scratch holds full-precision values.
+  const bool decode = &s == decode_scratch_.get();
+  auto attention = [&](std::size_t rows, std::uint32_t width) {
+    const std::size_t count = rows * hmax * width;
+    return decode ? count : (count + 1) / 2;
+  };
   auto plan = [&](std::size_t rows) {
     const std::size_t slots = std::size_t{c.n_expert_used} * rows;
     return std::max<std::size_t>(
@@ -468,12 +475,9 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
       Dev(&s.q,
           [&](std::size_t n) { return std::size_t{n} * hmax * c.head_k; }) &&
       Dev(&s.kva, [&](std::size_t n) { return std::size_t{n} * dk; }) &&
-      Dev(&s.qfull,
-          [&](std::size_t n) { return std::size_t{n} * hmax * dk; }) &&
-      Dev(&s.att,
-          [&](std::size_t n) { return std::size_t{n} * hmax * c.kv_lora; }) &&
-      Dev(&s.attv,
-          [&](std::size_t n) { return std::size_t{n} * hmax * c.head_v; }) &&
+      Dev(&s.qfull, [&](std::size_t n) { return attention(n, dk); }) &&
+      Dev(&s.att, [&](std::size_t n) { return attention(n, c.kv_lora); }) &&
+      Dev(&s.attv, [&](std::size_t n) { return attention(n, c.head_v); }) &&
       Dev(&s.gate,
           [&](std::size_t n) { return std::size_t{n} * hmax * c.head_v; }) &&
       Dev(&s.ik, [&](std::size_t n) { return std::size_t{n} * c.idx_dim; }) &&
