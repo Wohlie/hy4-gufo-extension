@@ -1032,8 +1032,11 @@ __global__ void __launch_bounds__(kWaves * 32)
                      const float* __restrict__ x, float* __restrict__ y,
                      uint32_t m, uint32_t k, uint32_t nt) {
   const uint32_t which = blockIdx.y;
-  GemvQ8_0RowsBody<kWaves, kCols>(which ? w2 : w1, x, y + (which ? m : 0), m, k,
-                                  nt, 0, k, 0, 2ull * m, 0);
+  const uint32_t t0 = blockIdx.z * kMaxTok;
+  GemvQ8_0RowsBody<kWaves, kCols>(which ? w2 : w1, x + (uint64_t)t0 * k,
+                                  y + (uint64_t)t0 * 2 * m + (which ? m : 0), m,
+                                  k, min(nt - t0, kMaxTok), 0, k, 0, 2ull * m,
+                                  0);
 }
 
 // --------------------------------------------------------------------- rope
@@ -3803,7 +3806,7 @@ int hy4_gemv_q8_0_pair_strided(const void* w1, const void* w2, const float* x,
   }
   const uint32_t nb = k / 32;
   auto launch_pair = [&]<uint32_t kWaves>(uint32_t t0, uint32_t nt) {
-    const dim3 grid(m / 32, 2);
+    const dim3 grid(m / 32, 2, (nt + kMaxTok - 1) / kMaxTok);
     const uint32_t threads = kWaves * 32;
     const uint8_t* p1 = (const uint8_t*)w1;
     const uint8_t* p2 = (const uint8_t*)w2;
@@ -3822,14 +3825,17 @@ int hy4_gemv_q8_0_pair_strided(const void* w1, const void* w2, const float* x,
       GemvQ8_0PairRows<kWaves, 8>
           <<<grid, threads, 0, stream>>>(p1, p2, xp, yp, m, k, nt);
   };
-  for (uint32_t t0 = 0; t0 < n; t0 += kMaxTok) {
-    const uint32_t nt = n - t0 < kMaxTok ? n - t0 : kMaxTok;
+  // Grid Z covers the whole prompt, keeping each tile's original dot order.
+  constexpr uint32_t kLaunchTokens = 65535 * kMaxTok;
+  for (uint32_t t0 = 0; t0 < n;) {
+    const uint32_t nt = n - t0 < kLaunchTokens ? n - t0 : kLaunchTokens;
     if (nb <= 4)
       launch_pair.template operator()<4>(t0, nt);
     else if (nb == 6)
       launch_pair.template operator()<6>(t0, nt);
     else
       launch_pair.template operator()<8>(t0, nt);
+    t0 += nt;
   }
   return Status();
 }
