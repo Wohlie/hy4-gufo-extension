@@ -3209,27 +3209,33 @@ void TestDecodeFusions() {
   Expect(std::memcmp(c1.data(), c2.data(), c1.size() * sizeof(float)) == 0,
          "rms_norm_pair_cat bit-exact");
 
-  // 3. hy4_gemv_q8_0_pair_strided == 2x hy4_gemv_q8_0_grouped + 2x copy_2d
+  // 3. Compare both projections, including a one-token tail after two tiles.
   const uint32_t m = 128, k = 128, n = 7;
   const auto qw1 = RandomQuant(HY4_TYPE_Q8_0, m, k);
   const auto qw2 = RandomQuant(HY4_TYPE_Q8_0, m, k);
-  const auto ix = Random(n * k);
   auto* dqw1 = Device(qw1);
   auto* dqw2 = Device(qw2);
-  auto* dix = Device(ix);
-  float* out1 = Device(std::vector<float>(n * 2 * m));
-  float* out2 = Device(std::vector<float>(n * 2 * m));
-  Expect(hy4_gemv_q8_0_grouped(dqw1, dix, out1, m, k, 1, n, k, 0, 2 * m, 0,
-                               nullptr) == 0 &&
-             hy4_gemv_q8_0_grouped(dqw2, dix, out1 + m, m, k, 1, n, k, 0, 2 * m,
-                                   0, nullptr) == 0,
-         "gemv_q8_0_pair_strided ref status");
-  Expect(
-      hy4_gemv_q8_0_pair_strided(dqw1, dqw2, dix, out2, m, k, n, nullptr) == 0,
-      "gemv_q8_0_pair_strided status");
-  const auto p1 = Host(out1, n * 2 * m), p2 = Host(out2, n * 2 * m);
-  Expect(std::memcmp(p1.data(), p2.data(), p1.size() * sizeof(float)) == 0,
-         "gemv_q8_0_pair_strided bit-exact");
+  auto check_pair = [&](const std::vector<float>& input) {
+    const auto count = static_cast<uint32_t>(input.size() / k);
+    auto* dix = Device(input);
+    float* out1 = Device(std::vector<float>(count * 2 * m));
+    float* out2 = Device(std::vector<float>(count * 2 * m));
+    Expect(hy4_gemv_q8_0_grouped(dqw1, dix, out1, m, k, 1, count, k, 0, 2 * m,
+                                 0, nullptr) == 0 &&
+               hy4_gemv_q8_0_grouped(dqw2, dix, out1 + m, m, k, 1, count, k, 0,
+                                     2 * m, 0, nullptr) == 0,
+           "gemv_q8_0_pair_strided ref status");
+    Expect(hy4_gemv_q8_0_pair_strided(dqw1, dqw2, dix, out2, m, k, count,
+                                      nullptr) == 0,
+           "gemv_q8_0_pair_strided status");
+    const auto p1 = Host(out1, count * 2 * m), p2 = Host(out2, count * 2 * m);
+    Expect(std::memcmp(p1.data(), p2.data(), p1.size() * sizeof(float)) == 0,
+           "gemv_q8_0_pair_strided bit-exact");
+  };
+  check_pair(Random(n * k));
+  std::vector<float> tail(17 * k);
+  std::iota(tail.begin(), tail.end(), 1.0f);
+  check_pair(tail);
 
   // 4. hy4_mla_prep_store == hy4_mla_prep + hy4_store_rows_half
   const uint32_t ql = 256, kvl = 128, nrot = 64, dk = kvl + nrot, ring = 32;
