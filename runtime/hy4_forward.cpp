@@ -369,8 +369,12 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
         std::size_t{c.n_ff_dense} * rows,
         std::size_t{c.n_expert_used} * rows * std::max(c.n_ff_exp, c.n_latent));
   };
-  s.ffn_b_resident = ffn(resident);
-  s.ffn_b_capacity = ffn(n);
+  auto ffn_b = [&](std::size_t rows) {
+    return std::max({ffn(rows), rows * hmax * std::max(c.head_k, c.head_v),
+                     rows * cols * c.engram_dim});
+  };
+  s.ffn_b_resident = ffn_b(resident);
+  s.ffn_b_capacity = ffn_b(n);
   // Dev counts floats. Batched attention stores two binary16 values per
   // float; the separate decode scratch holds full-precision values.
   const bool decode = &s == decode_scratch_.get();
@@ -455,14 +459,6 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
           [&](std::size_t n) { return std::size_t{modules} * n * cols; }) &&
       Dev(&s.engram_any,
           [&](std::size_t n) { return std::size_t{modules} * n; }) &&
-      Dev(&s.engram_normed,
-          [&](std::size_t n) {
-            return std::size_t{n} * cols * c.engram_dim;
-          }) &&
-      Dev(&s.engram_kv,
-          [&](std::size_t n) {
-            return std::size_t{n} * (c.hc + 1) * c.n_embd;
-          }) &&
       Dev(&s.h,
           [&](std::size_t n) { return std::size_t{n} * c.hc * c.n_embd; }) &&
       Dev(&s.post, [&](std::size_t n) { return std::size_t{n} * c.hc; }) &&
@@ -475,14 +471,7 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
       Dev(&s.qr, [&](std::size_t n) { return std::size_t{n} * c.q_lora; }) &&
       Dev(&s.qr_half,
           [&](std::size_t n) { return std::size_t{n} * c.q_lora; }) &&
-      Dev(&s.q,
-          [&](std::size_t n) { return std::size_t{n} * hmax * c.head_k; }) &&
       Dev(&s.kva, [&](std::size_t n) { return std::size_t{n} * dk; }) &&
-      Dev(&s.qfull, [&](std::size_t n) { return attention(n, dk); }) &&
-      Dev(&s.att, [&](std::size_t n) { return attention(n, c.kv_lora); }) &&
-      Dev(&s.attv, [&](std::size_t n) { return attention(n, c.head_v); }) &&
-      Dev(&s.gate,
-          [&](std::size_t n) { return std::size_t{n} * hmax * c.head_v; }) &&
       Dev(&s.ik, [&](std::size_t n) { return std::size_t{n} * c.idx_dim; }) &&
       Dev(&s.ivg,
           [&](std::size_t n) { return std::size_t{n} * 2 * c.idx_dim; }) &&
@@ -492,9 +481,16 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
                            std::size_t{c.idx_heads} * c.idx_dim, c.n_latent);
           }) &&
       Dev(&s.iw, [&](std::size_t n) { return std::size_t{n} * c.idx_heads; }) &&
-      Dev(&s.ffn_a, [&](std::size_t n) { return ffn(n); }) &&
-      Dev(&s.ffn_b, [&](std::size_t n) { return ffn(n); }) &&
-      Dev(&s.ffn_c, [&](std::size_t n) { return ffn(n); }) &&
+      Dev(&s.ffn_a,
+          [&](std::size_t n) {
+            return std::max(
+                {ffn(n), attention(n, c.kv_lora), n * (c.hc + 1) * c.n_embd});
+          }) &&
+      Dev(&s.ffn_b, ffn_b) &&
+      Dev(&s.ffn_c,
+          [&](std::size_t n) {
+            return std::max(ffn(n), attention(n, std::max(dk, c.head_v)));
+          }) &&
       Dev(&s.logits_r,
           [&](std::size_t n) { return std::size_t{n} * c.n_expert; }) &&
       Dev(&s.ids,
@@ -509,6 +505,12 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
       Dev(&s.logits, [&](std::size_t n) {
         return std::min<std::size_t>(n, kVecMax) * c.n_vocab;
       });
+  // Engram precedes attention. After query absorption, the indexer can
+  // use A and B while qfull stays live in C. Attend finishes all parts
+  // before the gate and value projection, then the FFN owns all three.
+  s.engram_kv = s.att = s.ffn_a;
+  s.engram_normed = s.q = s.gate = s.ffn_b;
+  s.qfull = s.attv = s.ffn_c;
   // The indexer finishes before routing. All routed experts finish
   // reading their latent input before their outputs are reduced.
   s.latent = s.moe = s.iq;
