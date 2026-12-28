@@ -452,11 +452,9 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
       Dev(&s.moe, [&](std::size_t n) { return std::size_t{n} * c.n_latent; }) &&
       Dev(&s.shared,
           [&](std::size_t n) { return std::size_t{n} * c.n_embd; }) &&
-      Dev(&s.logits,
-          [&](std::size_t n) {
-            return std::min<std::size_t>(n, kVecMax) * c.n_vocab;
-          }) &&
-      HostAlloc(&s.host_h, std::size_t{n} * c.hc * c.n_embd, owned);
+      Dev(&s.logits, [&](std::size_t n) {
+        return std::min<std::size_t>(n, kVecMax) * c.n_vocab;
+      });
   s.attn_work_floats = hy4_mla_attention_work(kVecMax, hmax, c.idx_top_k);
   return ok &&
          Dev(&s.attn_work, [&](std::size_t) { return s.attn_work_floats; });
@@ -1615,6 +1613,11 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
       y_norm = l.ffn_post_norm.f32();
 
     if (first.probe_) {
+      if (!s.host_h) {
+        const std::size_t capacity = wide ? m.MaxChunk() : Model::kVecMax;
+        if (!HostAlloc(&s.host_h, capacity * c.hc * c.n_embd, &m.allocations_))
+          return Fail(error, "hy4: layer probe allocation failed");
+      }
       HY4_CHECK(apply_post());
       HY4_CHECK(hipMemcpyAsync(s.host_h, s.h, std::size_t{n} * c.hc * c.n_embd * sizeof(float),
                                hipMemcpyDeviceToHost, st));
