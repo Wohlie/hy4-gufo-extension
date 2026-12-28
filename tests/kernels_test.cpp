@@ -2300,6 +2300,9 @@ void TestDecodeGemv() {
 }
 
 void TestF16Matmul() {
+  Expect(hy4_f16_dense(HY4_TYPE_Q8_0, nullptr, nullptr, nullptr, 256, 128, 0, 1,
+                       HY4_F16_X_HALF, nullptr) != 0,
+         "f16_dense rejects empty K before preloading weights");
   const auto half_round = [](const std::vector<float>& x) {
     std::vector<double> r(x.size());
     for (std::size_t i = 0; i < x.size(); ++i)

@@ -423,8 +423,7 @@ __device__ __forceinline__ void regw_q8_tile(const uint8_t* __restrict__ w,
   }
   u32x4 xv[kUnits];
   const auto load_x = [&](int stage) {
-    const RegWUniformBase base(
-        x + static_cast<uint64_t>(min(stage, stages - 1)) * kStage);
+    const RegWUniformBase base(x + static_cast<uint64_t>(stage) * kStage);
 #pragma unroll
     for (int p = 0; p < kUnits; ++p)
       xv[p] = base.Load<u32x4>(x_offset[p]);
@@ -437,8 +436,7 @@ __device__ __forceinline__ void regw_q8_tile(const uint8_t* __restrict__ w,
 
   uint32_t w_off = row * (uint32_t)(num_kb * 34);
   const auto load_w = [&](int kb, RegWQ8Block& b) {
-    const int kbc = min(kb, num_kb - 1);
-    const RegWUniformBase p(w + static_cast<uint64_t>(kbc) * 34);
+    const RegWUniformBase p(w + static_cast<uint64_t>(kb) * 34);
     b.d = p.Load<uint16_t>(w_off);
     b.q[0] = p.Load<u32x4>(w_off, 2);
     b.q[1] = p.Load<u32x4>(w_off, 18);
@@ -483,7 +481,7 @@ __device__ __forceinline__ void regw_q8_tile(const uint8_t* __restrict__ w,
   load_x(0);
   stage_x(0);
   asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-  for (int stage = 0; stage < stages; ++stage) {
+  for (int stage = 0; stage + 1 < stages; ++stage) {
     load_x(stage + 1);
     multiply(stage & 1, 0, b0);
     load_w(2 * stage + 2, b0);
@@ -492,6 +490,9 @@ __device__ __forceinline__ void regw_q8_tile(const uint8_t* __restrict__ w,
     stage_x((stage + 1) & 1);
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
   }
+  // The final stage has no successor to prefetch or publish to LDS.
+  multiply((stages - 1) & 1, 0, b0);
+  multiply((stages - 1) & 1, 1, b1);
 
 #pragma unroll
   for (int j = 0; j < 2; ++j) {
@@ -1127,8 +1128,8 @@ int dense_io(const DenseArgs& a, uint32_t io, hipStream_t stream) {
 }
 
 int dense_run(int type, const DenseArgs& a, uint32_t io, hipStream_t stream) {
-  if (a.m == 0 || a.m % 16 != 0 || a.m2 % 16 != 0 || a.k % 256 != 0 ||
-      a.n == 0 || a.groups == 0 || (a.m2 && a.groups != 1) ||
+  if (a.m == 0 || a.m % 16 != 0 || a.m2 % 16 != 0 || a.k == 0 ||
+      a.k % 256 != 0 || a.n == 0 || a.groups == 0 || (a.m2 && a.groups != 1) ||
       (io & ~(HY4_F16_X_HALF | HY4_F16_OUT_HALF)))
     return 1;
   switch (type) {
