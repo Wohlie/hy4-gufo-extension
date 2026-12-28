@@ -301,14 +301,33 @@ __global__ void __launch_bounds__(kBlock)
   const uint32_t lane = threadIdx.x % warpSize;
   const uint32_t warp = threadIdx.x / warpSize;
   const uint32_t warps = (blockDim.x + warpSize - 1) / warpSize;
+  // Keep the 16, 8, 4, 2, 1 XOR tree, but send a different token in
+  // each direction. After the first three steps each group of four
+  // lanes owns one token, with no duplicate reductions across groups.
+  static_assert(T == 8);
 #pragma unroll
-  for (uint32_t tt = 0; tt < T; ++tt)
+  for (uint32_t m = 0; m <= NM; ++m) {
+    float v[T];
 #pragma unroll
-    for (uint32_t m = 0; m <= NM; ++m) {
-      const float v = WarpSum(mix[tt][m]);
-      if (lane == 0)
-        scratch[tt * (NM + 1) + m][warp] = v;
+    for (uint32_t tt = 0; tt < T; ++tt)
+      v[tt] = mix[tt][m];
+#pragma unroll
+    for (int offset = 16; offset >= 4; offset >>= 1) {
+      const bool upper = lane & offset;
+#pragma unroll
+      for (int j = 0; j < offset / 4; ++j) {
+        const float a = v[j], b = v[j + offset / 4];
+        const float peer = __shfl_xor(upper ? a : b, offset);
+        // Preserve the operand order of the original lane-zero sum.
+        v[j] = (upper ? peer : a) + (upper ? b : peer);
+      }
     }
+    float sum = v[0];
+    sum += __shfl_xor(sum, 2);
+    sum += __shfl_xor(sum, 1);
+    if (lane % 4 == 0)
+      scratch[(lane / 4) * (NM + 1) + m][warp] = sum;
+  }
   __syncthreads();
   for (uint32_t j = threadIdx.x; j < kValues; j += blockDim.x) {
     const uint32_t tt = j / (NM + 1), m = j % (NM + 1);
