@@ -2410,6 +2410,50 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
 
   const std::uint32_t f = c.n_ff_exp;
   const std::uint32_t used = c.n_expert_used;
+  const auto fp32_type = [](int type) {
+    return type == HY4_TYPE_Q8_0 || type == HY4_TYPE_Q4_K ||
+           type == HY4_TYPE_Q4_PANEL || type == HY4_TYPE_Q5_K ||
+           type == HY4_TYPE_Q6_K;
+  };
+  const bool fp32_experts =
+      fp32_type(l.gate_exps.type) && fp32_type(l.up_exps.type) &&
+      fp32_type(l.down_exps.type) && c.n_latent % 256 == 0 && f % 256 == 0;
+  const bool read_ahead = !batched && n <= kReadAheadTokens;
+  const auto route = [&](const Exec& router) {
+    // Use the matrix-core router even for a one-token prompt tail: its
+    // logits differ from the decode kernel's in the last bits.
+    if (batched && l.gate_inp.type == HY4_TYPE_BF16 && c.n_embd % 32 == 0) {
+      HY4_CHECK(hy4_gemm_nt_bf16_wmma(
+          s.cur, static_cast<const std::uint16_t*>(l.gate_inp.data), s.logits_r,
+          n, c.n_expert, c.n_embd, router.stream));
+    } else if (!MatVec(l.gate_inp, s.cur, s.logits_r, c.n_expert, c.n_embd, n,
+                       router, error)) {
+      return false;
+    }
+    if (read_ahead && router.stream == st)
+      m.ReadAhead(kReadAheadLatent, l.routed_down);
+    HY4_CHECK(hy4_route(s.logits_r, l.exp_bias ? l.exp_bias.f32() : nullptr,
+                        s.ids, s.route_w, n, c.n_expert, used,
+                        c.expert_norm ? 1 : 0, c.expert_scale, router.stream));
+    return true;
+  };
+
+  // In multi-token decode the BF16 router only reads cur, and neither it
+  // nor the expert plan needs the shared and latent GEMVs' split scratch.
+  SideGuard side_guard{m.side_stream_};
+  const bool overlap_route = !batched && n > 1 && fp32_experts &&
+                             l.gate_inp.type == HY4_TYPE_BF16 &&
+                             m.side_stream_ != nullptr;
+  if (overlap_route) {
+    HY4_CHECK(hipEventRecord(m.side_start_, st));
+    HY4_CHECK(hipStreamWaitEvent(m.side_stream_, m.side_start_, 0));
+    side_guard.active = true;
+    if (!route(Exec{m.side_stream_, nullptr}))
+      return false;
+    HY4_CHECK(hy4_expert_plan(s.ids, n * used, s.route_plan, m.side_stream_));
+    HY4_CHECK(hipEventRecord(m.side_done_, m.side_stream_));
+  }
+
   // In batched MoE prefill, s.ffn_b is unused by the routed path (which writes
   // SwiGLU outputs directly to s.ffn_c), so a non-EXL3 shared expert can run
   // concurrently on side_stream_ using slices of s.ffn_b while the routed
@@ -2422,7 +2466,6 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
       l.up_shexp.type != kTypeExl3 && l.down_shexp.type != kTypeExl3 &&
       l.gate_shexp.type != kTypeHaloTq && l.up_shexp.type != kTypeHaloTq &&
       l.down_shexp.type != kTypeHaloTq;
-  SideGuard side_guard{m.side_stream_};
   if (overlap_shared) {
     HY4_CHECK(hipEventRecord(m.side_start_, st));
     HY4_CHECK(hipStreamWaitEvent(m.side_stream_, m.side_start_, 0));
@@ -2488,23 +2531,8 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
       return false;
   }
 
-  // Router on the full-width input; experts in the latent space.
-  // Prompt passes of every size take the matrix-core router, one token too: its
-  // logits differ from the exact kernel's in the last bits.
-  if (batched && l.gate_inp.type == HY4_TYPE_BF16 && c.n_embd % 32 == 0) {
-    HY4_CHECK(hy4_gemm_nt_bf16_wmma(
-        s.cur, static_cast<const std::uint16_t*>(l.gate_inp.data), s.logits_r,
-        n, c.n_expert, c.n_embd, st));
-  } else if (!MatVec(l.gate_inp, s.cur, s.logits_r, c.n_expert, c.n_embd, n, ex,
-                     error)) {
+  if (!overlap_route && !route(ex))
     return false;
-  }
-  const bool read_ahead = !batched && n <= kReadAheadTokens;
-  if (read_ahead)
-    m.ReadAhead(kReadAheadLatent, l.routed_down);
-  HY4_CHECK(hy4_route(s.logits_r, l.exp_bias ? l.exp_bias.f32() : nullptr,
-                      s.ids, s.route_w, n, c.n_expert, used,
-                      c.expert_norm ? 1 : 0, c.expert_scale, st));
   if (batched) {
     // The latent in binary16, the routed kernels' input format: each value
     // rounds once, as the kernels' staging rounded the FP32 latent.
@@ -2664,16 +2692,14 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   // FP32 expert GEMVs: SwiGLU(gate, up) times the route weight, then down.
   // A verify pass reads each expert's rows once and gives every slot the
   // bits of one-token decoding.
-  const auto fp32_type = [](int type) {
-    return type == HY4_TYPE_Q8_0 || type == HY4_TYPE_Q4_K ||
-           type == HY4_TYPE_Q4_PANEL || type == HY4_TYPE_Q5_K ||
-           type == HY4_TYPE_Q6_K;
-  };
-  if (fp32_type(l.gate_exps.type) && fp32_type(l.up_exps.type) &&
-      fp32_type(l.down_exps.type) && c.n_latent % 256 == 0 && f % 256 == 0) {
+  if (fp32_experts) {
     const std::uint32_t slots = n * used;
-    if (n > 1)
+    if (overlap_route) {
+      HY4_CHECK(hipStreamWaitEvent(st, m.side_done_, 0));
+      side_guard.active = false;
+    } else if (n > 1) {
       HY4_CHECK(hy4_expert_plan(s.ids, slots, s.route_plan, st));
+    }
     const std::int32_t* plan = n > 1 ? s.route_plan : nullptr;
     HY4_CHECK(hy4_gemv_experts_mixed(
         l.gate_exps.type, l.gate_exps.data, ExpertBytes(l.gate_exps),
