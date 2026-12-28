@@ -1122,24 +1122,26 @@ bool Session::Step(std::span<const std::int32_t> tokens, std::string* error) {
   return Pass(std::span(&part, 1), error);
 }
 
-bool Session::Verify(std::span<const std::int32_t> tokens, std::string* error) {
+bool Session::Verify(std::span<const std::int32_t> tokens, std::string* error,
+                     bool host_logits) {
   if (tokens.empty() || tokens.size() > kTapRows)
     return Fail(error, "hy4: verify takes 1 to 16 tokens");
   prompt_pass_ = false;
   pass_pos0_ = Position();
   tap_ready_ = false;
-  const PassPart part{this, tokens, &pass_logits_, true, true};
+  const PassPart part{this, tokens, &pass_logits_, true, !host_logits};
   return Pass(std::span(&part, 1), error);
 }
 
 bool Session::DecodeBatch(std::span<Session* const> sessions,
                           std::span<const std::span<const std::int32_t>> tokens,
-                          std::string* error) {
+                          std::string* error, bool host_logits) {
   if (sessions.size() != tokens.size() || sessions.empty())
     return Fail(error, "hy4: invalid decode batch");
   if (sessions.size() == 1) {
-    return tokens[0].size() == 1 ? sessions[0]->Step(tokens[0], error)
-                                 : sessions[0]->Verify(tokens[0], error);
+    return tokens[0].size() == 1
+               ? sessions[0]->Step(tokens[0], error)
+               : sessions[0]->Verify(tokens[0], error, host_logits);
   }
   std::vector<PassPart> parts;
   for (std::size_t i = 0; i < sessions.size(); ++i) {
@@ -1775,6 +1777,9 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
       }
     }
     m.logits_owners_.clear();
+    // Even a host-only head reuses the device rows. Retire the old
+    // generation before the first write, including on an error path.
+    ++m.logits_gen_;
   }
   const bool lazy = !wide && !first.through_logits_ &&
                     std::ranges::all_of(parts, [](const PassPart& pp) {
@@ -1810,8 +1815,7 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                                st));
       HY4_CHECK(hipStreamSynchronize(st));
       Session& se = *parts.front().session;
-      const std::uint64_t gen = ++m.logits_gen_;
-      se.logits_gen_ = gen;
+      se.logits_gen_ = m.logits_gen_;
       se.logits_row0_ = 0;
       se.logits_count_ = 1;
       se.last_row_ = 0;
@@ -1827,13 +1831,12 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                                std::size_t{n} * sizeof(std::int32_t),
                                hipMemcpyDeviceToHost, st));
       HY4_CHECK(hipStreamSynchronize(st));
-      const std::uint64_t gen = ++m.logits_gen_;
       for (const Rows& part : rows) {
         Session& se = *part.session;
         const PassPart& pp = parts[&part - rows.data()];
         if (part.n == 0)
           continue;
-        se.logits_gen_ = gen;
+        se.logits_gen_ = m.logits_gen_;
         se.logits_on_host_ = false;
         if (pp.all_logits) {
           se.logits_row0_ = part.row0;

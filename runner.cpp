@@ -742,8 +742,9 @@ public:
       std::string error;
       Session* session = &plan.hy4->session();
       const std::span<const std::int32_t> tokens(plan.tokens);
+      const bool host_logits = plan.work.config().logprobs.has_value();
       if (!Session::DecodeBatch(std::span(&session, 1), std::span(&tokens, 1),
-                                &error))
+                                &error, host_logits))
         throw std::runtime_error("Hy4 decode failed: " + error);
       plan.t2 = std::chrono::steady_clock::now();
     }
@@ -839,7 +840,11 @@ public:
         tokens.emplace_back(plans[i]->tokens);
       }
       std::string error;
-      const bool ok = Session::DecodeBatch(sessions, tokens, &error);
+      const bool host_logits =
+          group.size() == 1 &&
+          plans[group.front()]->work.config().logprobs.has_value();
+      const bool ok =
+          Session::DecodeBatch(sessions, tokens, &error, host_logits);
       const auto t2 = std::chrono::steady_clock::now();
       for (const std::size_t i : group) {
         if (!ok) {
