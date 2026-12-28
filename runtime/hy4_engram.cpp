@@ -159,12 +159,14 @@ void EngramReader::Worker() {
   std::unique_lock lock(mutex_);
   for (;;) {
     wake_.wait(lock, [&] {
-      return stop_ ||
-             (busy_ < depth_ && (!jobs_.empty() || !prefetch_.empty()));
+      return stop_ || (busy_ < depth_ && (!urgent_.empty() || !jobs_.empty() ||
+                                          !prefetch_.empty()));
     });
     if (stop_)
       return;
-    std::deque<Job>& queue = jobs_.empty() ? prefetch_ : jobs_;
+    std::deque<Job>& queue = !urgent_.empty() ? urgent_
+                             : jobs_.empty()  ? prefetch_
+                                              : jobs_;
     Job batch[kReadBatch];
     const std::size_t count =
         queue.size() >= depth_ * kReadBatch ? kReadBatch : 1;
@@ -226,8 +228,10 @@ std::shared_ptr<EngramReader::Gather> EngramReader::Start(
     gather->pending = jobs.size();
     if (direct_ && !urgent && !sampled_ && jobs.size() >= 4 * kWorkers)
       gather->misses = jobs.size();
-    jobs_.insert(urgent ? jobs_.begin() : jobs_.end(), jobs.begin(),
-                 jobs.end());
+    // Decode submits modules in layer order. Pushing each to the front
+    // would delay the first layer behind reads for much later layers.
+    auto& queue = urgent ? urgent_ : jobs_;
+    queue.insert(queue.end(), jobs.begin(), jobs.end());
   }
   if (jobs.size() >= kWorkers) {
     wake_.notify_all();
