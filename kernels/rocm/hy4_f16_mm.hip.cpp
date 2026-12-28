@@ -827,7 +827,7 @@ struct DenseChunks {
  * each with the activations it rereads (DS41's measured rule). The order does
  * not change any result. */
 DenseChunks dense_chunks(uint64_t block_bytes, uint64_t tile_bytes,
-                         uint32_t blocks, uint32_t tiles) {
+                         uint32_t blocks, uint32_t tiles, bool regw) {
   constexpr uint64_t kCache = 32ull << 20, kRowChunk = 5ull << 20,
                      kTileChunk = 12ull << 20;
   const uint64_t weights = block_bytes * blocks;
@@ -839,7 +839,9 @@ DenseChunks dense_chunks(uint64_t block_bytes, uint64_t tile_bytes,
     return {blocks, 1};
   if (tile_bytes * tiles <= kCache / 4 && block_bytes * 8 <= kRowChunk)
     return {fit(kRowChunk, block_bytes, blocks), tiles};
-  if (weights >= 2 * kCache)
+  // RegW also benefits between one and two cache sizes: the 51 MiB Q8
+  // attention gate otherwise streams the entire matrix for each token tile.
+  if (regw || weights >= 2 * kCache)
     return {fit(kRowChunk, block_bytes, blocks),
             fit(kTileChunk, tile_bytes, tiles)};
   return {blocks, 1};
@@ -956,8 +958,9 @@ int dense_launch(const DenseArgs& a, hipStream_t stream) {
       (uint64_t)a.n * a.k * 2 < (1ull << 32);
   if (full) {
     const uint64_t row_bytes = (uint64_t)a.k / 256 * F::kBlockBytes;
-    const DenseChunks c = dense_chunks(
-        kRows * row_bytes, (uint64_t)kTile * a.k * sizeof(X), blocks, full);
+    const DenseChunks c =
+        dense_chunks(kRows * row_bytes, (uint64_t)kTile * a.k * sizeof(X),
+                     blocks, full, use_regw);
     if constexpr (std::is_same_v<F, Q8> && sizeof(X) == 2) {
       if (use_regw) {
         regw_q8_kernel<true, 8, Y>
