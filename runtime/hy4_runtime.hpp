@@ -45,7 +45,7 @@ enum class CalibPoint {
   kHeadIn,
 };
 
-/// A resident weight: device bytes, ggml type (or kTypeExl3/kTypeHaloTq) and dimensions.
+/// A resident weight: device bytes, ggml or internal type and dimensions.
 struct Tensor {
   const void* data = nullptr;
   int type = 0;

@@ -2055,6 +2055,87 @@ void TestBf16() {
 // dispatch distinguishes, each token equal to a one-token call, the split
 // layout (scratch) equal to the lane layout (none), pairs equal to single
 // calls, and the fused SwiGLU.
+// Exercise both sides of the 16-row boundary, including the final partial
+// workgroup, with single-slot, grouped, task-major and prefill readers.
+void TestExpertPanels() {
+  constexpr uint32_t m = 48, k = 1536, experts = 16, slots = 129 * experts;
+  constexpr uint64_t bytes = m * k / 256 * 144;
+  auto* g = Device(RandomQuant(HY4_TYPE_Q4_K, m * experts, k));
+  auto* u = Device(RandomQuant(HY4_TYPE_Q4_K, m * experts, k));
+  std::vector<int32_t> ids(slots);
+  for (uint32_t i = 0; i < slots; ++i)
+    ids[i] = i % experts;
+  auto* did = Device(ids);
+  auto* plan = Device(std::vector<int32_t>(hy4_expert_plan_ints()));
+  auto* dx = Device(Random(16 * k));
+  auto* rw = Device(Random(slots, 0.1f, 1.0f));
+  auto* y = Device(std::vector<float>(slots * m));
+  const auto x = Random(slots * k);
+  std::vector<uint16_t> half(x.size());
+  std::transform(x.begin(), x.end(), half.begin(), HalfBits);
+  auto* xh = Device(half);
+  auto* yh = Device(std::vector<uint16_t>(slots * m));
+  auto* dr = Device(std::vector<int32_t>(slots));
+  auto* db = Device(std::vector<int32_t>(experts + 1));
+  auto* dt =
+      Device(std::vector<int32_t>(hy4_f16_routed_max_tiles(slots, experts)));
+  auto* routes = Device(std::vector<int32_t>(16, 1));
+  const auto run = [&](int type) {
+    std::vector<uint8_t> results;
+    const auto capture = [&](auto* p, uint32_t count) {
+      const auto offset = results.size();
+      const auto size = count * sizeof(*p);
+      results.resize(offset + size);
+      Expect(hipDeviceSynchronize() == hipSuccess &&
+                 hipMemcpy(results.data() + offset, p, size,
+                           hipMemcpyDeviceToHost) == hipSuccess,
+             "panel readback");
+    };
+    const int sentinel = type == HY4_TYPE_Q4_K ? 0x5c : 0xa3;
+    for (uint32_t n : {1u, 2u, 4u, 6u, 7u, 8u, 13u, 16u}) {
+      Expect(hy4_expert_plan(routes, n, plan, nullptr) == 0, "panel plan");
+      for (bool pair : {false, true}) {
+        Expect(hipMemset(y, sentinel, n * m * sizeof(*y)) == hipSuccess &&
+                   hy4_gemv_experts(type, g, pair ? u : nullptr, bytes, dx, 1,
+                                    routes, plan, pair ? rw : nullptr, 0.3f, y,
+                                    m, k, n, n, nullptr) == 0,
+               "panel decode");
+        capture(y, n * m);
+      }
+    }
+    for (uint32_t n : {127u, 128u, 129u}) {
+      const auto count = n * experts;
+      const auto nt = hy4_f16_routed_max_tiles(count, experts);
+      Expect(hy4_f16_routed_plan_gpu(did, count, experts, dr, db, dt, nt,
+                                     nullptr) == 0,
+             "panel prefill plan");
+      Expect(hipMemset(yh, sentinel, count * m * sizeof(*yh)) == hipSuccess &&
+                 hy4_f16_routed(type, g, u, bytes, xh, experts, dr, db, dt, nt,
+                                rw, 0.3f, yh, m, k, nullptr) == 0,
+             "panel prefill gate/up");
+      capture(yh, count * m);
+      Expect(hipMemset(y, sentinel, count * m * sizeof(*y)) == hipSuccess &&
+                 hy4_f16_routed(type, g, nullptr, bytes, xh, 1, dr, db, dt, nt,
+                                nullptr, 0.0f, y, m, k, nullptr) == 0,
+             "panel prefill down");
+      capture(y, count * m);
+    }
+    return results;
+  };
+  const auto raw = run(HY4_TYPE_Q4_K);
+  for (auto* p : {g, u})
+    Expect(hy4_pack_q4_experts(p, m * experts, nullptr) == 0, "pack experts");
+  Expect(run(HY4_TYPE_Q4_PANEL) == raw, "panels match row-major experts");
+  for (auto* p : {g, u})
+    (void)hipFree(p);
+  for (auto* p : {did, routes, plan, dr, db, dt})
+    (void)hipFree(p);
+  for (auto* p : {dx, rw, y})
+    (void)hipFree(p);
+  for (auto* p : {xh, yh})
+    (void)hipFree(p);
+}
+
 // hy4_gemv_experts against a double reference, and verify passes (slots
 // sharing experts) bit for bit against one-slot launches.
 void TestExpertGemv() {
@@ -3551,6 +3632,7 @@ int main() {
     }
     (void)d_bytes;
   }
+  TestExpertPanels();
   if (g_failures) {
     std::fprintf(stderr, "%d failures\n", g_failures);
     return 1;

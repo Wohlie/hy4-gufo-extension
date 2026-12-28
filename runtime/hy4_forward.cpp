@@ -72,9 +72,9 @@ bool HostAlloc(T** p, std::size_t count, std::vector<void*>* owned) {
 // Bytes of one expert's [dims[1]][dims[0]] matrix of a 3-D expert tensor.
 std::uint64_t ExpertBytes(const Tensor& w) {
   const std::uint64_t block = w.type == HY4_TYPE_Q8_0   ? 34
-                              : w.type == HY4_TYPE_Q4_K ? 144
                               : w.type == HY4_TYPE_Q5_K ? 176
-                                                        : 210;
+                              : w.type == HY4_TYPE_Q6_K ? 210
+                                                        : 144;
   const std::uint64_t values = w.type == HY4_TYPE_Q8_0 ? 32 : 256;
   return w.dims[0] * w.dims[1] / values * block;
 }
@@ -2640,7 +2640,8 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   // bits of one-token decoding.
   const auto fp32_type = [](int type) {
     return type == HY4_TYPE_Q8_0 || type == HY4_TYPE_Q4_K ||
-           type == HY4_TYPE_Q5_K || type == HY4_TYPE_Q6_K;
+           type == HY4_TYPE_Q4_PANEL || type == HY4_TYPE_Q5_K ||
+           type == HY4_TYPE_Q6_K;
   };
   if (fp32_type(l.gate_exps.type) && fp32_type(l.up_exps.type) &&
       fp32_type(l.down_exps.type) && c.n_latent % 256 == 0 && f % 256 == 0) {
