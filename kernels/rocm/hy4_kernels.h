@@ -178,6 +178,12 @@ int hy4_gemv_experts_mixed(int type, const void* w, uint64_t expert_bytes,
 int hy4_gemv_pair(int type, const void* w1, float* y1, uint32_t m1,
                   const void* w2, float* y2, uint32_t m2, const float* x,
                   uint32_t k, uint32_t n, void* scratch, hipStream_t stream);
+/* Two Q8_0 projections in one split grid: shared = down [3072,1536] mid,
+ * latent = routed_down [1536,3072] cur. Requires scratch and 3..16 tokens. */
+int hy4_gemv_q8_0_shared_latent(const void* down, const float* mid,
+                                float* shared, const void* routed_down,
+                                const float* cur, float* latent, uint32_t n,
+                                void* scratch, hipStream_t stream);
 /* Gate and up matrices of one type and shape over one x, fused with the
  * SwiGLU: y = silu(min(gate x, limit)) * clamp(up x, +-limit) (no clamp for
  * limit <= 0), each product as hy4_gemv computes it. */

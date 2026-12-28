@@ -2249,6 +2249,41 @@ void TestDecodeGemv() {
   (void)hipFree(scratch);
 }
 
+// The two projections exchange their input and output widths. The latent
+// branch consumes a different activation and must not read the shared one.
+void TestSharedLatent() {
+  constexpr uint32_t h = 3072, d = 1536, n = HY4_GEMV_MAX_TOKENS;
+  auto* down = Device(RandomQuant(HY4_TYPE_Q8_0, h, d));
+  auto* route = Device(RandomQuant(HY4_TYPE_Q8_0, d, h));
+  auto* mid = Device(Random(n * d));
+  auto* cur = Device(Random(n * h));
+  auto* shared = Device(std::vector<float>(n * h));
+  auto* latent = Device(std::vector<float>(n * d));
+  auto* scratch = Device(std::vector<uint8_t>(hy4_gemv_scratch_bytes()));
+  Expect(hy4_gemv(HY4_TYPE_Q8_0, down, mid, shared, h, d, n, nullptr,
+                  nullptr) == 0 &&
+             hy4_gemv(HY4_TYPE_Q8_0, route, cur, latent, d, h, n, nullptr,
+                      nullptr) == 0,
+         "separate shared and latent projections");
+  const auto a = Host(shared, n * h), b = Host(latent, n * d);
+  for (uint32_t cols : {3u, 5u, 7u, 9u, 16u, 4u, 6u, 8u}) {
+    (void)hipMemset(shared, 0xff, n * h * sizeof(float));
+    (void)hipMemset(latent, 0xff, n * d * sizeof(float));
+    Expect(hy4_gemv_q8_0_shared_latent(down, mid, shared, route, cur, latent,
+                                       cols, scratch, nullptr) == 0,
+           "joint projection status");
+    Expect(std::memcmp(Host(shared, cols * h).data(), a.data(),
+                       cols * h * sizeof(float)) == 0 &&
+               std::memcmp(Host(latent, cols * d).data(), b.data(),
+                           cols * d * sizeof(float)) == 0,
+           "joint projection equals two lane launches");
+  }
+  for (auto* p : {down, route, scratch})
+    (void)hipFree(p);
+  for (auto* p : {mid, cur, shared, latent})
+    (void)hipFree(p);
+}
+
 void TestF16Matmul() {
   Expect(hy4_f16_dense(HY4_TYPE_Q8_0, nullptr, nullptr, nullptr, 256, 128, 0, 1,
                        HY4_F16_X_HALF, nullptr) != 0,
@@ -3444,6 +3479,7 @@ int main() {
     (void)d_bytes;
   }
   TestExpertPanels();
+  TestSharedLatent();
   if (g_failures) {
     std::fprintf(stderr, "%d failures\n", g_failures);
     return 1;
