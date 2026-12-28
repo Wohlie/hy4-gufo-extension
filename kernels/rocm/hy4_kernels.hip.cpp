@@ -4348,10 +4348,18 @@ int hy4_gemv_q8_0_pair_strided(const void* w1, const void* w2, const float* x,
     else if (n <= 4)
       GemvQ8_0PairRows<kWaves, 4>
           <<<dim3(m / 32, 2, 1), threads, 0, stream>>>(p1, p2, x, y, m, k, n);
-    else
-      GemvQ8_0PairRows<kWaves, 8>
-          <<<dim3(m / 32, 2, (n + 7) / 8), threads, 0, stream>>>(p1, p2, x, y,
-                                                                 m, k, n);
+    else {
+      // Each Z block handles one token tile. Keep even very long passes within
+      // the grid limit and advance the two interleaved output rows together.
+      constexpr uint32_t kLaunchTokens = 65535 * kMaxTok;
+      for (uint32_t t0 = 0; t0 < n;) {
+        const uint32_t nt = n - t0 < kLaunchTokens ? n - t0 : kLaunchTokens;
+        const dim3 grid(m / 32, 2, (nt + kMaxTok - 1) / kMaxTok);
+        GemvQ8_0PairRows<kWaves, kMaxTok><<<grid, threads, 0, stream>>>(
+            p1, p2, x + (uint64_t)t0 * k, y + (uint64_t)t0 * 2 * m, m, k, nt);
+        t0 += nt;
+      }
+    }
   };
   if (nb <= 4)
     launch_pair.template operator()<4>();
