@@ -528,10 +528,8 @@ private:
   // keys [max_context / kpool][idx_dim].
   std::vector<float*> idx_rows_;
   std::vector<float*> idx_pooled_;
-  // Indexer score fallback [kVecMax][pool rows] and selections
-  // [MaxChunk()][(top pools + 1) kpool].
+  // Indexer score fallback [kVecMax][pool rows].
   float* score_ = nullptr;
-  std::int32_t* sel_ = nullptr;
   // Draft taps (EnableTaps): rows [kTapRows][n_embd] and, per tapped layer,
   // selections [kTapRows][tap_sel_count_]; tap_row_ is the frontier's row.
   // The scratch of the pass being evaluated (Model::scratch_ or
