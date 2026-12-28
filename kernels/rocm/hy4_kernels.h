@@ -27,6 +27,11 @@ enum {
   HY4_TYPE_F8_E4M3 = 43,
 };
 
+/* Device-only Q4_K layout for routed experts. Each panel holds six K blocks,
+ * each with all 16 headers followed by all 16 payloads. Same bytes as GGUF. */
+enum { HY4_TYPE_Q4_PANEL = -12, HY4_PANEL_ROWS = 16, HY4_PANEL_COLS = 1536 };
+int hy4_pack_q4_experts(void* w, uint32_t rows, hipStream_t stream);
+
 /* dst[i] = src[ids[i]] for n rows of row_bytes bytes (a multiple of 4). */
 int hy4_gather_rows(const void* src, uint64_t row_bytes, const int32_t* ids,
                     uint32_t n, void* dst, hipStream_t stream);

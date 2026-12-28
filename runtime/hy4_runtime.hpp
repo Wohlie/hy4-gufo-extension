@@ -29,7 +29,7 @@ class EngramReader;
 /// Synthetic tensor type for EXL3 trellis matrices (outside ggml_type range).
 inline constexpr int kTypeExl3 = 1000;
 
-/// A resident weight: device bytes, ggml type (or kTypeExl3) and dimensions.
+/// A resident weight: device bytes, ggml or internal type and dimensions.
 struct Tensor {
   const void* data = nullptr;
   int type = 0;
