@@ -537,24 +537,9 @@ void TestGemv() {
                    heads = 2, nt = 77, row = m + n_rot;
     const auto aw = RandomQ8_0(heads * m * nope / 32);
     const auto aq = Random(nt * heads * hk);
-    uint16_t* wq = Device(std::vector<uint16_t>(aw.size() * 32));
-    float* wd = Device(std::vector<float>(aw.size()));
-    Expect(hy4_q8_0_split(Device(aw), aw.size(), wq, wd, nullptr) == 0,
-           "q8_0_split status");
-    std::vector<double> split(aw.size() * 32);
-    {
-      const auto bits = Host(wq, aw.size() * 32);
-      const auto hd = Host(wd, aw.size());
-      for (std::size_t i = 0; i < split.size(); ++i) {
-        split[i] = HalfValue(bits[i]);
-        Expect(split[i] == aw[i / 32].qs[i % 32], "q8_0_split values");
-      }
-      for (std::size_t b = 0; b < aw.size(); ++b)
-        Expect(hd[b] == HalfValue(aw[b].d), "q8_0_split scales");
-    }
     uint16_t* out = Device(std::vector<uint16_t>(nt * heads * row));
-    Expect(hy4_mla_absorb(wq, wd, Device(aq), out, nt, heads, nope, n_rot, m,
-                          nullptr) == 0,
+    Expect(hy4_mla_absorb(Device(aw), Device(aq), out, nt, heads, nope, n_rot,
+                          m, nullptr) == 0,
            "mla_absorb status");
     const auto got_bits = Host(out, nt * heads * row);
     std::vector<float> got(nt * heads * row);
@@ -576,8 +561,8 @@ void TestGemv() {
           got[o + i] = (float)HalfValue(got_bits[o + i]);
       }
     Near(got, want, 1e-3, "mla_absorb");
-    Expect(hy4_mla_absorb(nullptr, nullptr, nullptr, nullptr, 1, 1, nope, n_rot,
-                          256, nullptr) != 0,
+    Expect(hy4_mla_absorb(nullptr, nullptr, nullptr, 1, 1, nope, n_rot, 256,
+                          nullptr) != 0,
            "mla_absorb rejects kv_lora 256");
   }
 }

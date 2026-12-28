@@ -3288,30 +3288,16 @@ __global__ void __launch_bounds__(512)
   }
 }
 
-// Splits Q8_0 blocks into their values as binary16 (exact for int8) and
-// their scales as FP32.
-__global__ void Q8_0Split(const uint8_t* src, uint64_t blocks, _Float16* q,
-                          float* d) {
-  const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= blocks * 32)
-    return;
-  const uint8_t* blk = src + (i / 32) * 34;
-  q[i] = (_Float16)(int8_t)blk[2 + i % 32];
-  if (i % 32 == 0)
-    d[i / 32] = (float)*reinterpret_cast<const _Float16*>(blk);
-}
-
 // MLA query absorption for prefill passes: out[t, h] = [wk_b[h] . q_nope,
-// q_rope] in binary16, the operand layout MlaPrefill reads. wk_b is split by
-// Q8_0Split. Block (head h, 64 tokens), sixteen waves; wave w owns outputs
+// q_rope] in binary16, the operand layout MlaPrefill reads.
+// Block (head h, 64 tokens), sixteen waves; wave w owns outputs
 // 32 w .. 32 w + 31 of the four 16-token tiles, so each weight fragment feeds
 // four products. Heads vary fastest across the grid, so the blocks in flight
 // read and write neighbouring rows (token-major order ran at half the
-// bandwidth). q_nope is staged once in LDS as binary16, and the next step's
-// weight fragments load during this step's products. A 16-wide k step lies
-// inside one 32-value block, so each block's two steps accumulate apart and
-// are scaled by the output row's block scale; every output sums in the same
-// order whatever the token count. Results leave through LDS as whole rows.
+// bandwidth). Stage q_nope once in LDS and read wk_b directly from the Q8_0
+// blocks used for decode. Both 16-wide steps of a block share a scale; int8
+// converts exactly to binary16. Scale each block's sum in the same order
+// whatever the token count. Results leave through LDS as whole rows.
 constexpr uint32_t kAbsTok = 64;
 constexpr uint32_t kAbsTiles = kAbsTok / 16;
 constexpr uint32_t kAbsOut = 512;
@@ -3319,9 +3305,8 @@ constexpr uint32_t kAbsMaxK = 256;
 constexpr uint32_t kAbsOutPitch = kAbsOut + 8;
 
 __global__ void __launch_bounds__(512)
-    MlaAbsorb(const _Float16* wq, const float* wd, const float* q,
-              _Float16* out, uint32_t n, uint32_t heads, uint32_t nope,
-              uint32_t n_rot) {
+    MlaAbsorb(const BlockQ8_0* wk_b, const float* q, _Float16* out, uint32_t n,
+              uint32_t heads, uint32_t nope, uint32_t n_rot) {
   __shared__ __align__(16) _Float16 xs[kAbsTok * (kAbsMaxK + 8)];
   __shared__ __align__(16) _Float16 os[16 * kAbsOutPitch];
   const uint32_t tid = threadIdx.x;
@@ -3333,7 +3318,7 @@ __global__ void __launch_bounds__(512)
   const uint32_t g = blockIdx.x;
   const uint32_t t0 = blockIdx.y * kAbsTok;
   const uint32_t o0 = wave * 32;
-  const uint32_t steps = nope / 16;
+  const uint32_t blocks = nope / 32;
   const uint32_t head_k = nope + n_rot;
   const uint32_t row_out = kAbsOut + n_rot;
 
@@ -3350,53 +3335,42 @@ __global__ void __launch_bounds__(512)
       d[3] = (_Float16)v.w;
     }
 
-  const _Float16* wr[2];
-  float dv[2][kAbsMaxK / 32];
-#pragma unroll
-  for (uint32_t c = 0; c < 2; ++c) {
-    const uint64_t o = (uint64_t)g * kAbsOut + o0 + c * 16 + row;
-    wr[c] = wq + o * nope;
-#pragma unroll
-    for (uint32_t b = 0; b < kAbsMaxK / 32; ++b)
-      dv[c][b] = b < nope / 32 ? wd[o * (nope / 32) + b] : 0.0f;
-  }
-  MlaHalf16 bv[2] = {MlaLoad16(wr[0]), MlaLoad16(wr[1])};
   __syncthreads();
-
   MlaFloat8 acc[kAbsTiles][2] = {};
-  MlaFloat8 part[kAbsTiles][2] = {};
-  for (uint32_t s = 0; s < steps; ++s) {
-    const uint32_t kk = s * 16;
-    MlaHalf16 nb[2] = {bv[0], bv[1]};
-    if (s + 1 < steps) {
-      nb[0] = MlaLoad16(wr[0] + kk + 16);
-      nb[1] = MlaLoad16(wr[1] + kk + 16);
-    }
+  for (uint32_t b = 0; b < blocks; ++b) {
+    BlockQ8_0 w[2];
 #pragma unroll
-    for (uint32_t r = 0; r < kAbsTiles; ++r) {
-      const MlaHalf16 a = MlaLoad16(xs + (r * 16 + row) * pitch + kk);
-#pragma unroll
-      for (uint32_t c = 0; c < 2; ++c)
-        part[r][c] = MlaWmma(a, bv[c], part[r][c]);
+    for (uint32_t c = 0; c < 2; ++c) {
+      const uint64_t o = (uint64_t)g * kAbsOut + o0 + c * 16 + row;
+      w[c] = wk_b[o * blocks + b];
     }
-    if (s % 2 == 1) {
+    MlaFloat8 part[kAbsTiles][2] = {};
+#pragma unroll
+    for (uint32_t j = 0; j < 2; ++j) {
+      MlaHalf16 bv[2];
 #pragma unroll
       for (uint32_t c = 0; c < 2; ++c) {
-        float d = 0.0f;
+        using I8x16 = __attribute__((__vector_size__(16))) int8_t;
+        I8x16 bytes;
+        __builtin_memcpy(&bytes, w[c].qs + j * 16, sizeof(bytes));
+        bv[c] = __builtin_convertvector(bytes, MlaHalf16);
+      }
 #pragma unroll
-        for (uint32_t b = 0; b < kAbsMaxK / 32; ++b)
-          d = b == s / 2 ? dv[c][b] : d;
+      for (uint32_t r = 0; r < kAbsTiles; ++r) {
+        const MlaHalf16 a =
+            MlaLoad16(xs + (r * 16 + row) * pitch + b * 32 + j * 16);
 #pragma unroll
-        for (uint32_t r = 0; r < kAbsTiles; ++r) {
-#pragma unroll
-          for (uint32_t i = 0; i < 8; ++i)
-            acc[r][c][i] += d * part[r][c][i];
-          part[r][c] = MlaFloat8{};
-        }
+        for (uint32_t c = 0; c < 2; ++c)
+          part[r][c] = MlaWmma(a, bv[c], part[r][c]);
       }
     }
-    bv[0] = nb[0];
-    bv[1] = nb[1];
+#pragma unroll
+    for (uint32_t r = 0; r < kAbsTiles; ++r)
+#pragma unroll
+      for (uint32_t c = 0; c < 2; ++c)
+#pragma unroll
+        for (uint32_t i = 0; i < 8; ++i)
+          acc[r][c][i] += __half2float(w[c].d) * part[r][c][i];
   }
 
   // One 16-token tile at a time: fragments to LDS, then whole rows out, the
@@ -4358,28 +4332,17 @@ int hy4_dequant_q8_0(const void* src, uint64_t blocks, float* out, hipStream_t s
   return Status();
 }
 
-int hy4_q8_0_split(const void* src, uint64_t blocks, uint16_t* q, float* d,
-                   hipStream_t stream) {
-  if (blocks == 0)
-    return 0;
-  const uint64_t count = blocks * 32;
-  Q8_0Split<<<(unsigned)((count + 255) / 256), 256, 0, stream>>>(
-      static_cast<const uint8_t*>(src), blocks, reinterpret_cast<_Float16*>(q),
-      d);
-  return Status();
-}
-
-int hy4_mla_absorb(const uint16_t* wq, const float* wd, const float* q,
-                   uint16_t* out, uint32_t n, uint32_t heads, uint32_t nope,
-                   uint32_t n_rot, uint32_t kv_lora, hipStream_t stream) {
+int hy4_mla_absorb(const void* wk_b, const float* q, uint16_t* out, uint32_t n,
+                   uint32_t heads, uint32_t nope, uint32_t n_rot,
+                   uint32_t kv_lora, hipStream_t stream) {
   if (kv_lora != kAbsOut || nope % 32 != 0 || nope == 0 || nope > kAbsMaxK ||
       n_rot % 8 != 0 || n_rot > 128)
     return 1;
   if (n == 0 || heads == 0)
     return 0;
   MlaAbsorb<<<dim3(heads, (n + kAbsTok - 1) / kAbsTok), 512, 0, stream>>>(
-      reinterpret_cast<const _Float16*>(wq), wd, q,
-      reinterpret_cast<_Float16*>(out), n, heads, nope, n_rot);
+      static_cast<const BlockQ8_0*>(wk_b), q, reinterpret_cast<_Float16*>(out),
+      n, heads, nope, n_rot);
   return Status();
 }
 
