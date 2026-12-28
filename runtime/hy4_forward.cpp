@@ -369,6 +369,8 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
         std::size_t{c.n_ff_dense} * rows,
         std::size_t{c.n_expert_used} * rows * std::max(c.n_ff_exp, c.n_latent));
   };
+  s.ffn_b_resident = ffn(resident);
+  s.ffn_b_capacity = ffn(n);
   // Dev counts floats. Batched attention stores two binary16 values per
   // float; the separate decode scratch holds full-precision values.
   const bool decode = &s == decode_scratch_.get();
@@ -778,7 +780,7 @@ mem::StateDeclaration Model::DeclareSessionState(
     }
   }
   const std::uint32_t top_pools = c.idx_top_k / c.kpool - 1;
-  (void)decl.Fixed(std::size_t{kScoreRows} * pools * sizeof(float));
+  (void)decl.Fixed(std::size_t{kVecMax} * pools * sizeof(float));
   (void)decl.Fixed(std::size_t{max_chunk_} * (top_pools + 1) * c.kpool *
                    sizeof(std::int32_t));
   return decl;
@@ -2288,18 +2290,23 @@ bool Session::Indexer(std::uint32_t il, std::uint32_t row0, std::uint32_t n,
   const std::uint32_t top = c.idx_top_k / c.kpool - 1;
   const std::uint32_t n_pool_max = (pos0 + n - 1) / c.kpool;
   if (n_pool_max <= top) return true;
-  // Scores and selections in slices of kScoreRows tokens, so that the score
-  // buffer stays [kScoreRows][pools] however wide the pass; each token's
-  // selection depends only on its own visible pools.
+  // The key compressor has finished with ffn_b. Borrow its backed rows
+  // until the attention gate; the session fallback fits a full decode.
+  // A token's selection depends only on its own visible pools.
+  const std::size_t cells =
+      n > Model::kResidentRows ? s.ffn_b_capacity : s.ffn_b_resident;
+  const auto step = static_cast<std::uint32_t>(std::clamp<std::size_t>(
+      cells / n_pool_max, Model::kVecMax, Model::kScoreRows));
+  float* score = step > Model::kVecMax ? s.ffn_b : score_;
   const std::uint32_t n_sel_row = (top + 1) * c.kpool;
-  for (std::uint32_t t = 0; t < n; t += Model::kScoreRows) {
-    const std::uint32_t rows = std::min(Model::kScoreRows, n - t);
+  for (std::uint32_t t = 0; t < n; t += step) {
+    const std::uint32_t rows = std::min(step, n - t);
     const std::uint32_t pools_max = (pos0 + t + rows - 1) / c.kpool;
     const std::size_t r = std::size_t{row0} + t;
     HY4_CHECK(hy4_indexer_score(
         s.iq + r * c.idx_heads * d, s.iw + r * c.idx_heads, idx_pooled_[il],
-        s.n_pool + r, pools_max, score_, rows, c.idx_heads, d, st));
-    HY4_CHECK(hy4_kpool_select(score_, s.n_pool + r, pools_max, s.pos + r, top,
+        s.n_pool + r, pools_max, score, rows, c.idx_heads, d, st));
+    HY4_CHECK(hy4_kpool_select(score, s.n_pool + r, pools_max, s.pos + r, top,
                                c.kpool, sel_ + std::size_t{t} * n_sel_row, rows,
                                st));
   }

@@ -118,8 +118,7 @@ public:
   static constexpr std::uint32_t kVecMax = 16;
   /// Rows of each indexer layer's value and gate ring.
   static constexpr std::uint32_t kIndexerRing = kMaxChunk + 8;
-  /// Tokens whose indexer scores one launch computes ([kScoreRows][pools]
-  /// per session: 2.1 GB at 1M tokens).
+  /// Maximum number of tokens scored by one indexer launch.
   static constexpr std::uint32_t kScoreRows = 2048;
 
   ~Model();
@@ -529,7 +528,7 @@ private:
   // keys [max_context / kpool][idx_dim].
   std::vector<float*> idx_rows_;
   std::vector<float*> idx_pooled_;
-  // Indexer scores [kScoreRows][pool rows] and selections
+  // Indexer score fallback [kVecMax][pool rows] and selections
   // [MaxChunk()][(top pools + 1) kpool].
   float* score_ = nullptr;
   std::int32_t* sel_ = nullptr;
