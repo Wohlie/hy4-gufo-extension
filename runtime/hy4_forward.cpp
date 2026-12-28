@@ -417,7 +417,8 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
       Dev(&s.h,
           [&](std::size_t n) { return std::size_t{n} * c.hc * c.n_embd; }) &&
       Dev(&s.post, [&](std::size_t n) { return std::size_t{n} * c.hc; }) &&
-      Dev(&s.x, [&](std::size_t n) { return std::size_t{n} * c.n_embd; }) &&
+      Dev(&s.x,
+          [&](std::size_t n) { return n * std::max(c.n_embd, c.idx_top_k); }) &&
       Dev(&s.cur, [&](std::size_t n) { return std::size_t{n} * c.n_embd; }) &&
       Dev(&s.cur_half,
           [&](std::size_t n) { return std::size_t{n} * c.n_embd; }) &&
@@ -700,10 +701,7 @@ mem::StateDeclaration Model::DeclareSessionState(
                          c.kpool);
     }
   }
-  const std::uint32_t top_pools = c.idx_top_k / c.kpool - 1;
   (void)decl.Fixed(std::size_t{kVecMax} * pools * sizeof(float));
-  (void)decl.Fixed(std::size_t{max_chunk_} * (top_pools + 1) * c.kpool *
-                   sizeof(std::int32_t));
   return decl;
 }
 
@@ -756,7 +754,6 @@ std::unique_ptr<Session> Model::CreateSession(std::uint32_t max_context,
     }
   }
   s->score_ = st.data<float>(id++);
-  s->sel_ = st.data<std::int32_t>(id++);
   return s;
 }
 
@@ -2136,6 +2133,9 @@ bool Session::Indexer(std::uint32_t il, std::uint32_t row0, std::uint32_t n,
       cells / n_pool_max, Model::kVecMax, Model::kScoreRows));
   float* score = step > Model::kVecMax ? s.ffn_b : score_;
   const std::uint32_t n_sel_row = (top + 1) * c.kpool;
+  // HC has consumed the mix. Attend reads each part's selection and copies
+  // any draft tap on this stream before the next part or HC reuses x.
+  auto* selection = reinterpret_cast<std::int32_t*>(s.x);
   for (std::uint32_t t = 0; t < n; t += step) {
     const std::uint32_t rows = std::min(step, n - t);
     const std::uint32_t pools_max = (pos0 + t + rows - 1) / c.kpool;
@@ -2144,11 +2144,11 @@ bool Session::Indexer(std::uint32_t il, std::uint32_t row0, std::uint32_t n,
         s.iq + r * c.idx_heads * d, s.iw + r * c.idx_heads, idx_pooled_[il],
         s.n_pool + r, pools_max, score, rows, c.idx_heads, d, st));
     HY4_CHECK(hy4_kpool_select(score, s.n_pool + r, pools_max, s.pos + r, top,
-                               c.kpool, sel_ + std::size_t{t} * n_sel_row, rows,
-                               st));
+                               c.kpool, selection + std::size_t{t} * n_sel_row,
+                               rows, st));
   }
-  *sel = sel_;
-  *n_sel = (top + 1) * c.kpool;
+  *sel = selection;
+  *n_sel = n_sel_row;
   return true;
 }
 
