@@ -200,25 +200,20 @@ int hy4_gemv_q5_0_pair_strided(const void* w1, const void* w2, const float* x,
                                float* y, uint32_t m, uint32_t k, uint32_t n,
                                hipStream_t stream);
 
-/* Splits Q8_0 blocks into their values as binary16 bits (q, 32 per block)
- * and their scales (d, one per block), for hy4_mla_absorb. */
-int hy4_q8_0_split(const void* src, uint64_t blocks, uint16_t* q, float* d,
-                   hipStream_t stream);
-
 /* MLA query absorption for prefill passes, on the matrix cores: out[t, h] =
  * [wk_b[h] . q[t, h, 0:nope], q[t, h, nope:nope + n_rot]] as binary16 bits,
- * [n][heads][kv_lora + n_rot], with wk_b [heads][kv_lora][nope] split by
- * hy4_q8_0_split and q [n][heads][nope + n_rot]. q is rounded to binary16,
+ * [n][heads][kv_lora + n_rot], with Q8_0 wk_b [heads][kv_lora][nope]
+ * and q [n][heads][nope + n_rot]. q is rounded to binary16,
  * the weights are exact, and each output sums in an order independent of n.
  * kv_lora must be 512, nope a multiple of 32 up to 256, n_rot a multiple of 8
  * up to 128. */
-int hy4_mla_absorb(const uint16_t* wq, const float* wd, const float* q,
-                   uint16_t* out, uint32_t n, uint32_t heads, uint32_t nope,
-                   uint32_t n_rot, uint32_t kv_lora, hipStream_t stream);
+int hy4_mla_absorb(const void* wk_b, const float* q, uint16_t* out, uint32_t n,
+                   uint32_t heads, uint32_t nope, uint32_t n_rot,
+                   uint32_t kv_lora, hipStream_t stream);
 
 /* Same as hy4_mla_absorb, fusing interleaved 3D M-RoPE on the n_rot tail of q
  * into the binary16 copy (avoids a separate Rope pass over q). */
-int hy4_mla_absorb_rope(const uint16_t* wq, const float* wd, const float* q,
+int hy4_mla_absorb_rope(const void* wk_b, const float* q,
                         const int32_t* pos, const int32_t* pos_hw, float base,
                         uint16_t* out, uint32_t n, uint32_t heads,
                         uint32_t nope, uint32_t n_rot, uint32_t kv_lora,

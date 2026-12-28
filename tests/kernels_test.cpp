@@ -537,24 +537,11 @@ void TestGemv() {
                    heads = 2, nt = 77, row = m + n_rot;
     const auto aw = RandomQ8_0(heads * m * nope / 32);
     const auto aq = Random(nt * heads * hk);
-    uint16_t* wq = Device(std::vector<uint16_t>(aw.size() * 32));
-    float* wd = Device(std::vector<float>(aw.size()));
-    Expect(hy4_q8_0_split(Device(aw), aw.size(), wq, wd, nullptr) == 0,
-           "q8_0_split status");
-    std::vector<double> split(aw.size() * 32);
-    {
-      const auto bits = Host(wq, aw.size() * 32);
-      const auto hd = Host(wd, aw.size());
-      for (std::size_t i = 0; i < split.size(); ++i) {
-        split[i] = HalfValue(bits[i]);
-        Expect(split[i] == aw[i / 32].qs[i % 32], "q8_0_split values");
-      }
-      for (std::size_t b = 0; b < aw.size(); ++b)
-        Expect(hd[b] == HalfValue(aw[b].d), "q8_0_split scales");
-    }
     uint16_t* out = Device(std::vector<uint16_t>(nt * heads * row));
-    Expect(hy4_mla_absorb(wq, wd, Device(aq), out, nt, heads, nope, n_rot, m,
-                          nullptr) == 0,
+    const auto* daw = Device(aw);
+    const auto* daq = Device(aq);
+    Expect(hy4_mla_absorb(daw, daq, out, nt, heads, nope, n_rot, m, nullptr) ==
+               0,
            "mla_absorb status");
     const auto got_bits = Host(out, nt * heads * row);
     std::vector<float> got(nt * heads * row);
@@ -589,15 +576,15 @@ void TestGemv() {
       int32_t* dhw = Device(pos_hw);
       for (const int32_t* hw_ptr :
            {(const int32_t*)nullptr, (const int32_t*)dhw}) {
-        float* dq_sep = Device(aq);
+        float* dq_sep = daq;
         uint16_t* out_sep = Device(std::vector<uint16_t>(nt * heads * row));
         uint16_t* out_fus = Device(std::vector<uint16_t>(nt * heads * row));
         Expect(
             hy4_rope_3d(dq_sep, dpos, hw_ptr, nt, heads, (uint64_t)heads * hk,
                         hk, nope, n_rot, 10000.0f, nullptr) == 0 &&
-                hy4_mla_absorb(wq, wd, dq_sep, out_sep, nt, heads, nope, n_rot,
+                hy4_mla_absorb(daw, dq_sep, out_sep, nt, heads, nope, n_rot,
                                m, nullptr) == 0 &&
-                hy4_mla_absorb_rope(wq, wd, Device(aq), dpos, hw_ptr, 10000.0f,
+                hy4_mla_absorb_rope(daw, daq, dpos, hw_ptr, 10000.0f,
                                     out_fus, nt, heads, nope, n_rot, m,
                                     nullptr) == 0,
             "mla_absorb_rope status");
@@ -628,7 +615,7 @@ void TestGemv() {
         uint16_t* out_one = Device(std::vector<uint16_t>(heads * row));
         const uint32_t check_t = 16;
         Expect(hy4_mla_absorb_rope(
-                   wq, wd, Device(aq) + (std::size_t)check_t * heads * hk,
+                   daw, daq + (std::size_t)check_t * heads * hk,
                    dpos + check_t, hw_ptr ? hw_ptr + 2 * check_t : nullptr,
                    10000.0f, out_one, 1, heads, nope, n_rot, m, nullptr) == 0,
                "mla_absorb_rope single-token status");
@@ -638,12 +625,12 @@ void TestGemv() {
                hw_ptr ? "mla_absorb_rope 3d token-invariant"
                       : "mla_absorb_rope 1d token-invariant");
       }
-      Expect(hy4_mla_absorb_rope(wq, wd, Device(aq), dpos, dhw, 10000.0f, out,
+      Expect(hy4_mla_absorb_rope(daw, daq, dpos, dhw, 10000.0f, out,
                                  nt, heads, nope, 32, m, nullptr) != 0,
              "mla_absorb_rope rejects 3d n_rot != 64");
     }
-    Expect(hy4_mla_absorb(nullptr, nullptr, nullptr, nullptr, 1, 1, nope, n_rot,
-                          256, nullptr) != 0,
+    Expect(hy4_mla_absorb(nullptr, nullptr, nullptr, 1, 1, nope, n_rot, 256,
+                          nullptr) != 0,
            "mla_absorb rejects kv_lora 256");
   }
 }

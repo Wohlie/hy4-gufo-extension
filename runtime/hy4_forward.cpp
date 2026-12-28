@@ -633,21 +633,6 @@ bool Model::AllocScratch(std::string* error) {
   }
   sample_scratch_ = sample_scratch;
   sample_out_host_ = sample_out;
-  for (Layer& l : weights_.layers) {
-    const std::uint64_t blocks =
-        l.wk_b.dims[0] * l.wk_b.dims[1] * l.wk_b.dims[2] / 32;
-    std::uint16_t* q = nullptr;
-    float* d = nullptr;
-    if (!DeviceAlloc(&q, blocks * 32, owned) ||
-        !DeviceAlloc(&d, blocks, owned) ||
-        hy4_q8_0_split(l.wk_b.data, blocks, q, d, stream_) != 0) {
-      return Fail(error, "hy4: wk_b split failed");
-    }
-    l.wk_b_q = q;
-    l.wk_b_d = d;
-  }
-  if (hipStreamSynchronize(stream_) != hipSuccess)
-    return Fail(error, "hy4: wk_b split failed");
   return RouterToBf16(error) && BuildHeadScreen(error);
 }
 
@@ -2045,7 +2030,7 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
   // q_rope rotation directly into the tail copy.
   auto* qh = reinterpret_cast<std::uint16_t*>(s.qfull);
   if (batched) {
-    HY4_CHECK(hy4_mla_absorb_rope(l.wk_b_q, l.wk_b_d, s.q, s.rope, hw, base, qh,
+    HY4_CHECK(hy4_mla_absorb_rope(l.wk_b.data, s.q, s.rope, hw, base, qh,
                                   n, heads, nope, c.n_rot, c.kv_lora, st));
   } else {
     HY4_CHECK(hy4_gemv_q8_0_grouped(l.wk_b.data, s.q, s.qfull, c.kv_lora, nope, heads, n,
