@@ -1909,11 +1909,21 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
 
 namespace {
 
-// Weights read ahead in decode passes while a layer's small kernels leave
-// memory idle (E86, E125): the attention gate during the attention, the shared
-// expert after it, the latent projection during routing, and the next layer's
-// query projections after the experts. Passes of more than eight tokens were
-// not measured.
+// If an operation fails before the main stream has joined the side stream,
+// don't let a subsequent pass reuse its scratch while it is still writing.
+struct SideGuard {
+  hipStream_t stream;
+  bool active = false;
+  ~SideGuard() {
+    if (active)
+      (void)hipStreamSynchronize(stream);
+  }
+};
+
+// Read weights ahead during short decode passes (E86, E125): the attention
+// gate when not computed concurrently, the shared expert after attention,
+// the latent projection during routing and the next layer's query projections
+// after the experts. Passes of more than eight tokens were not measured.
 constexpr std::uint32_t kReadAheadTokens = 8;
 constexpr std::uint64_t kReadAheadGate = std::uint64_t{16} << 20;
 constexpr std::uint64_t kReadAheadShared = std::uint64_t{8} << 20;
@@ -2040,8 +2050,26 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
   }
   if (c.has_indexer[il] && !IndexerProject(parts, il, n, error))
     return false;
-  if (!batched && n <= kReadAheadTokens)
-    m.ReadAhead(kReadAheadGate, l.attn_gate);
+  SideGuard gate_guard{m.side_stream_};
+  float* gate = nullptr;
+  if (!batched && n <= kReadAheadTokens) {
+    if (n == 1 && first.tap_index_.empty() &&
+        l.attn_gate.type == HY4_TYPE_Q8_0 &&
+        DecodeGemv(l.attn_gate, heads * c.head_v, c.n_embd, n, ex)) {
+      // The indexer can still use s.gate as score space. Singleton decode
+      // uses only row zero of qfull/attv; borrow the next backed row of C.
+      gate = s.ffn_c + std::size_t{heads} * std::max(dk, c.head_v);
+      HY4_CHECK(hipEventRecord(m.side_start_, st));
+      HY4_CHECK(hipStreamWaitEvent(m.side_stream_, m.side_start_, 0));
+      gate_guard.active = true;
+      HY4_CHECK(hy4_gemv(l.attn_gate.type, l.attn_gate.data, s.cur, gate,
+                         heads * c.head_v, c.n_embd, n, nullptr,
+                         m.side_stream_));
+      HY4_CHECK(hipEventRecord(m.side_done_, m.side_stream_));
+    } else {
+      m.ReadAhead(kReadAheadGate, l.attn_gate);
+    }
+  }
   // Each session's rows: its cache, its keys and its selection.
   for (const Rows& part : parts) {
     if (!part.session->Attend(il, part.row0, part.n, fused_kv_store, error))
@@ -2124,9 +2152,14 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
                                      nullptr, /*input_ready=*/true))
         return Fail(error, "hy4: HaloTQ fused attn_gate+wo failed");
     } else {
-      if (!MatVecGate(l.attn_gate, s.cur, s.gate, s.attv, heads * c.head_v,
-                      c.n_embd, n, ex, error))
+      if (gate) {
+        HY4_CHECK(hipStreamWaitEvent(st, m.side_done_, 0));
+        gate_guard.active = false;
+        HY4_CHECK(hy4_sigmoid_mul(s.attv, gate, heads * c.head_v, st));
+      } else if (!MatVecGate(l.attn_gate, s.cur, s.gate, s.attv, heads * c.head_v,
+                             c.n_embd, n, ex, error)) {
         return false;
+      }
       if (!MatVec(l.wo, s.attv, s.y, c.n_embd, heads * c.head_v, n, ex, error))
         return false;
     }
@@ -2389,14 +2422,7 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
       l.up_shexp.type != kTypeExl3 && l.down_shexp.type != kTypeExl3 &&
       l.gate_shexp.type != kTypeHaloTq && l.up_shexp.type != kTypeHaloTq &&
       l.down_shexp.type != kTypeHaloTq;
-  struct SideGuard {
-    hipStream_t stream{nullptr};
-    bool active{false};
-    ~SideGuard() {
-      if (active && stream)
-        (void)hipStreamSynchronize(stream);
-    }
-  } side_guard{m.side_stream_, false};
+  SideGuard side_guard{m.side_stream_};
   if (overlap_shared) {
     HY4_CHECK(hipEventRecord(m.side_start_, st));
     HY4_CHECK(hipStreamWaitEvent(m.side_stream_, m.side_start_, 0));
