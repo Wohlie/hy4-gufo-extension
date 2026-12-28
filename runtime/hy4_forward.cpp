@@ -2454,6 +2454,7 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     HY4_CHECK(hipEventRecord(m.side_done_, m.side_stream_));
   }
 
+  bool latent_ready = false;
   // In batched MoE prefill, s.ffn_b is unused by the routed path (which writes
   // SwiGLU outputs directly to s.ffn_c), so a non-EXL3 shared expert can run
   // concurrently on side_stream_ using slices of s.ffn_b while the routed
@@ -2527,8 +2528,19 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     if (!SwigluVec(l.gate_shexp, l.up_shexp, s.ffn_a, s.ffn_b, s.ffn_c, f,
                    s.cur, c.n_embd, n, ex, error, cur_half))
       return false;
-    if (!MatVec(l.down_shexp, s.ffn_c, s.shared, c.n_embd, f, n, ex, error))
+    if (overlap_route && n >= 3 && ex.gemv_scratch && c.n_embd == 3072 &&
+        f == 1536 && c.n_latent == f && l.down_shexp.type == HY4_TYPE_Q8_0 &&
+        l.routed_down.type == HY4_TYPE_Q8_0 &&
+        DecodeGemv(l.down_shexp, c.n_embd, f, n, ex) &&
+        DecodeGemv(l.routed_down, f, c.n_embd, n, ex)) {
+      HY4_CHECK(hy4_gemv_q8_0_shared_latent(l.down_shexp.data, s.ffn_c,
+                                            s.shared, l.routed_down.data, s.cur,
+                                            s.latent, n, ex.gemv_scratch, st));
+      latent_ready = true;
+    } else if (!MatVec(l.down_shexp, s.ffn_c, s.shared, c.n_embd, f, n, ex,
+                       error)) {
       return false;
+    }
   }
 
   if (!overlap_route && !route(ex))
@@ -2640,8 +2652,8 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
                                c.n_embd, c.rms_eps, st));
     return true;
   }
-  if (!MatVec(l.routed_down, s.cur, s.latent, c.n_latent, c.n_embd, n, ex,
-              error))
+  if (!latent_ready && !MatVec(l.routed_down, s.cur, s.latent, c.n_latent,
+                               c.n_embd, n, ex, error))
     return false;
   const auto read_next_layer = [&] {
     if (read_ahead && il + 1 < c.n_layer) {

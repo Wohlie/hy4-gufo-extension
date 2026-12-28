@@ -311,7 +311,7 @@ __global__ void __launch_bounds__(kWave* kWaves)
  * (their slice results follow the gate's in part) and the last workgroup
  * stores the SwiGLU as the kernel above does. Every row and token matches
  * the kernel above bit for bit. */
-template<int kType, int S, bool kSwiGLU, int kCols>
+template<int kType, int S, bool kSwiGLU, int kCols, bool kTwoInputs = false>
 __global__ void __launch_bounds__(kWave* kWaves)
     split_gemv_kernel(const uint8_t* __restrict__ w,
                       const uint8_t* __restrict__ w_up, float limit,
@@ -321,7 +321,8 @@ __global__ void __launch_bounds__(kWave* kWaves)
                       const uint8_t* __restrict__ w2, float* __restrict__ y2,
                       uint32_t m1, uint32_t n, float* __restrict__ part,
                       uint32_t* __restrict__ counter,
-                      const float* __restrict__ add, bool gate) {
+                      const float* __restrict__ add, bool gate,
+                      const float* x2 = nullptr) {
   using F = Format<kType>;
   static_assert(F::kTasks == kWaves, "one wave per task");
   constexpr int kMats = kSwiGLU ? 2 : 1;
@@ -332,9 +333,17 @@ __global__ void __launch_bounds__(kWave* kWaves)
   const uint32_t slice = blockIdx.x % S;
   const uint32_t row0 = tile * kWave;
   const uint32_t row = min(row0 + lane, m - 1);
-  const uint32_t blocks_per_row = k / 256;
   // m1 is a multiple of 32, so a workgroup's rows come from one matrix.
   const bool second = row0 >= m1;
+  if constexpr (kTwoInputs) {
+    // The latent input width is the shared projection's output width.
+    if (second) {
+      x = x2;
+      k = m1;
+      x_stride = k;
+    }
+  }
+  const uint32_t blocks_per_row = k / 256;
   const uint64_t offset =
       (uint64_t)(second ? row - m1 : row) * blocks_per_row * F::kBlockBytes;
   const uint8_t* base[kMats];
@@ -1267,6 +1276,36 @@ extern "C" int hy4_gemv_pair(int type, const void* w1, float* y1, uint32_t m1,
     return 1;
   return run(type, w1, nullptr, 0.0f, x, y1, m1 + m2, k, Second{w2, y2, m1},
              Tokens{n, k, m1}, scratch, stream);
+}
+
+extern "C" int hy4_gemv_q8_0_shared_latent(const void* down, const float* mid,
+                                           float* shared,
+                                           const void* routed_down,
+                                           const float* cur, float* latent,
+                                           uint32_t n, void* scratch,
+                                           hipStream_t stream) {
+  if (!scratch || n < 3 || n > HY4_GEMV_MAX_TOKENS)
+    return 1;
+  constexpr uint32_t h = 3072, d = 1536, rows = h + d, slices = 8;
+  static_assert(rows * slices * HY4_GEMV_MAX_TOKENS <= kSplitPartFloats);
+  auto* part = static_cast<float*>(scratch);
+  auto* counter = reinterpret_cast<uint32_t*>(part + kSplitPartFloats);
+  const auto issue = [&]<int C>() {
+    split_gemv_kernel<8, slices, false, C, true>
+        <<<rows / kWave * slices, kWave * kWaves, 0, stream>>>(
+            static_cast<const uint8_t*>(down), nullptr, 0.0f, mid, d, shared, h,
+            rows, d, rows, static_cast<const uint8_t*>(routed_down), latent, h,
+            n, part, counter, nullptr, false, cur);
+  };
+  if (n <= 4)
+    issue.template operator()<4>();
+  else if (n <= 6)
+    issue.template operator()<6>();
+  else if (n <= 8)
+    issue.template operator()<8>();
+  else
+    issue.template operator()<16>();
+  return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 
 extern "C" int hy4_gemv_swiglu(int type, const void* gate, const void* up,
