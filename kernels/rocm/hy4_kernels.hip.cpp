@@ -570,7 +570,7 @@ __global__ void __launch_bounds__(kBlock)
   }
 }
 
-template<uint32_t HC, uint32_t kPer>
+template<uint32_t HC, uint32_t kPer, bool Recent = false>
 __global__ void __launch_bounds__(kBlock)
     HcApplyNormFast(const float* __restrict__ h,
                     const float* __restrict__ partial,
@@ -583,7 +583,8 @@ __global__ void __launch_bounds__(kBlock)
   __shared__ float mix_s[kHcMaxMix + 1];
   __shared__ float pre_s[HC];
   __shared__ float scratch[32];
-  const uint32_t t = blockIdx.y;
+  // A wide post-mix exceeds cache. Read its last published residuals first.
+  const uint32_t t = Recent ? gridDim.y - 1 - blockIdx.y : blockIdx.y;
   const uint32_t n_mix = post ? 2 * HC : HC;
   const float* part = partial + (uint64_t)t * kHcSlices * (kHcMaxMix + 1);
   if (threadIdx.x <= n_mix) {
@@ -4159,7 +4160,11 @@ int hy4_hc_post_pre_norm(const float* y, const float* post_prev, float* h,
   }
   constexpr uint32_t kPer = 12;
   auto* oh = reinterpret_cast<_Float16*>(out_half);
-  if (hc == 4 && dim <= kPer * kBlock)
+  if (y && post && hc == 4 && dim == 3072 && n >= 1024)
+    HcApplyNormFast<4, kPer, true><<<dim3(1, n), kBlock, 0, stream>>>(
+        h, partial, scale, base, nullptr, out, out_norm, post, dim, eps, hc_eps,
+        magnitude, oh);
+  else if (hc == 4 && dim <= kPer * kBlock)
     HcApplyNormFast<4, kPer><<<dim3(1, n), kBlock, 0, stream>>>(
         h, partial, scale, base, nullptr, out, out_norm, post, dim, eps, hc_eps,
         magnitude, oh);
