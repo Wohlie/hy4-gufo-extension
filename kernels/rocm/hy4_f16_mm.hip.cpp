@@ -969,20 +969,6 @@ int dense_launch(const DenseArgs& a, hipStream_t stream) {
       a.gate == nullptr && a.k <= 3072 &&
       (uint64_t)std::max(a.m, a.m2) * (a.k / 32) * 34 < (1ull << 32) &&
       (uint64_t)a.n * a.k * 2 < (1ull << 32);
-  if constexpr (std::is_same_v<F, Q8> && sizeof(X) == 2 && sizeof(Y) == 4) {
-    // Let the last partial tile share the 64-head gate's weight traversal.
-    if (use_regw && a.m == 16384 && a.k == 3072 && !a.w2 && !a.m2 && full &&
-        a.n % kTile) {
-      const uint32_t tiles = full + 1;
-      const DenseChunks c =
-          dense_chunks(kRows * (uint64_t)(a.k / 32) * 34,
-                       (uint64_t)kTile * a.k * 2, blocks, tiles, true);
-      regw_q8_kernel<false, 8, Y><<<blocks * tiles, kRegWThreads, 0, stream>>>(
-          a.w, xt, yt, a.m, a.n, a.k, 0, nullptr, nullptr, 0, blocks, tiles,
-          std::min(c.rows, blocks), std::min(c.tiles, tiles));
-      return hipGetLastError() == hipSuccess ? 0 : 1;
-    }
-  }
   if (full) {
     const uint64_t row_bytes = (uint64_t)a.k / 256 * F::kBlockBytes;
     const DenseChunks c =
