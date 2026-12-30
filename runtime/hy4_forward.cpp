@@ -396,20 +396,6 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
                  std::size_t{modules} * n * cols * c.engram_dim, owned)) &&
       HostAlloc(&s.engram_valid_host, std::size_t{modules} * n * cols, owned) &&
       HostAlloc(&s.engram_any_host, std::size_t{modules} * n, owned) &&
-      (engram_exl3_k_ > 0 || Dev(&s.engram_rows,
-                                 [&](std::size_t n) {
-                                   return std::size_t{modules} * n * cols *
-                                          engram_row_bytes;
-                                 })) &&
-      (engram_exl3_k_ == 0 || Dev(&s.engram_f32_rows,
-                                  [&](std::size_t n) {
-                                    return std::size_t{modules} * n * cols *
-                                           c.engram_dim;
-                                  })) &&
-      Dev(&s.engram_valid,
-          [&](std::size_t n) { return std::size_t{modules} * n * cols; }) &&
-      Dev(&s.engram_any,
-          [&](std::size_t n) { return std::size_t{modules} * n; }) &&
       Dev(&s.h,
           [&](std::size_t n) { return std::size_t{n} * c.hc * c.n_embd; }) &&
       Dev(&s.post, [&](std::size_t n) { return std::size_t{n} * c.hc; }) &&
@@ -417,7 +403,14 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
           [&](std::size_t n) {
             return n * std::max({c.n_embd, c.idx_top_k, c.q_lora});
           }) &&
-      Dev(&s.cur, [&](std::size_t n) { return std::size_t{n} * c.n_embd; }) &&
+      Dev(&s.cur,
+          [&](std::size_t n) {
+            const std::size_t row = engram_exl3_k_
+                                        ? c.engram_dim * sizeof(float)
+                                        : engram_row_bytes;
+            return n * std::max<std::size_t>(c.n_embd,
+                                             (cols * row + 3) / 4 + cols + 1);
+          }) &&
       Dev(&s.cur_half,
           [&](std::size_t n) { return std::size_t{n} * c.n_embd; }) &&
       Dev(&s.y,
@@ -1374,6 +1367,14 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
   s.iw = s.ivg + std::size_t{n} * 2 * c.idx_dim;
   s.qr_half =
       reinterpret_cast<std::uint16_t*>(s.iw + std::size_t{n} * c.idx_heads);
+  // Host gathers overlap, not their consumers on st. HC writes the
+  // normalized rows only after this layer's Engram application.
+  if (!c.engram_layers.empty()) {
+    s.engram_valid = s.cur;
+    s.engram_any = s.cur + std::size_t{n} * c.EngramCols();
+    s.engram_f32_rows = s.engram_any + n;
+    s.engram_rows = reinterpret_cast<std::uint8_t*>(s.engram_f32_rows);
+  }
   for (const Rows& part : rows) {
     part.session->scratch_ = &s;
     if (part.n == 0)
@@ -1474,23 +1475,22 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                               c.engram_dim, b, dst + idx * c.engram_dim);
         }
       }
-      rc = hipMemcpyAsync(s.engram_f32_rows + rows * c.engram_dim, dst,
+      rc = hipMemcpyAsync(s.engram_f32_rows, dst,
                           std::size_t{n} * cols * c.engram_dim * sizeof(float),
                           hipMemcpyHostToDevice, st);
     } else {
       const std::uint32_t row_bytes =
           m.engram_row_bytes_ ? m.engram_row_bytes_ : c.engram_dim;
-      rc = hipMemcpyAsync(
-          s.engram_rows + rows * row_bytes, s.engram_host + rows * row_bytes,
-          std::size_t{n} * cols * row_bytes, hipMemcpyHostToDevice, st);
+      rc = hipMemcpyAsync(s.engram_rows, s.engram_host + rows * row_bytes,
+                          std::size_t{n} * cols * row_bytes,
+                          hipMemcpyHostToDevice, st);
     }
     if (rc == hipSuccess)
-      rc = hipMemcpyAsync(s.engram_valid + rows, s.engram_valid_host + rows,
+      rc = hipMemcpyAsync(s.engram_valid, s.engram_valid_host + rows,
                           std::size_t{n} * cols * sizeof(float),
                           hipMemcpyHostToDevice, st);
     if (rc == hipSuccess)
-      rc = hipMemcpyAsync(s.engram_any + std::size_t{e} * n,
-                          s.engram_any_host + std::size_t{e} * n,
+      rc = hipMemcpyAsync(s.engram_any, s.engram_any_host + std::size_t{e} * n,
                           std::size_t{n} * sizeof(float), hipMemcpyHostToDevice,
                           st);
     return rc;
@@ -1562,21 +1562,15 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
       HY4_CHECK(engram_ready(static_cast<std::uint32_t>(e)));
       const std::uint32_t width = cols * c.engram_dim;
       if (m.engram_exl3_k_ > 0) {
-        HY4_CHECK(
-            hy4_engram_rows_f32(s.engram_f32_rows + std::size_t(e) * n * width,
-                                s.engram_valid + std::size_t(e) * n * cols,
-                                l.engram_lookup_norm.f32(), s.engram_normed, n,
-                                cols, c.engram_dim, kEngramEps, st));
+        HY4_CHECK(hy4_engram_rows_f32(
+            s.engram_f32_rows, s.engram_valid, l.engram_lookup_norm.f32(),
+            s.engram_normed, n, cols, c.engram_dim, kEngramEps, st));
       } else if (m.engram_type_ == HY4_TYPE_Q5_0) {
-        const std::size_t row_stride = std::size_t(cols) * m.engram_row_bytes_;
         HY4_CHECK(hy4_engram_rows_q5_0(
-            s.engram_rows + std::size_t(e) * n * row_stride,
-            s.engram_valid + std::size_t(e) * n * cols,
-            l.engram_lookup_norm.f32(), s.engram_normed, n, cols, c.engram_dim,
-            kEngramEps, st));
+            s.engram_rows, s.engram_valid, l.engram_lookup_norm.f32(),
+            s.engram_normed, n, cols, c.engram_dim, kEngramEps, st));
       } else {
-        HY4_CHECK(hy4_engram_rows(s.engram_rows + std::size_t(e) * n * width,
-                                  s.engram_valid + std::size_t(e) * n * cols,
+        HY4_CHECK(hy4_engram_rows(s.engram_rows, s.engram_valid,
                                   l.engram_lookup_norm.f32(), s.engram_normed,
                                   n, cols, c.engram_dim, kEngramEps, st));
       }
@@ -1584,9 +1578,10 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
         return false;
       }
       HY4_CHECK(hy4_add_bias_rows(s.engram_kv, l.engram_kv_b.f32(), n, c.hc + 1, c.n_embd, st));
-      HY4_CHECK(hy4_engram_apply(s.h, s.engram_kv, l.engram_gate.f32(), l.engram_hc_scale.f32(),
-                                 l.engram_pre_gamma.f32(), s.engram_any + std::size_t(e) * n, n, c.hc, c.n_embd,
-                                 kEngramEps, st));
+      HY4_CHECK(hy4_engram_apply(s.h, s.engram_kv, l.engram_gate.f32(),
+                                 l.engram_hc_scale.f32(),
+                                 l.engram_pre_gamma.f32(), s.engram_any, n,
+                                 c.hc, c.n_embd, kEngramEps, st));
     }
 
     const bool attn_needs_f32 = c.has_indexer[il] || reads_f32(l.wq_a) ||
