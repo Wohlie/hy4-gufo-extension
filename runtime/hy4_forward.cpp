@@ -508,6 +508,33 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
          Dev(&s.attn_work, [&](std::size_t) { return s.attn_work_floats; });
 }
 
+std::uint32_t EngramMemo::Acquire(const std::uint64_t* ids, bool* hit) {
+  std::uint32_t oldest = 0;
+  for (std::uint32_t i = 0; i < kSlots; ++i) {
+    if (age[i] && keys[i][0] == ids[0] &&
+        std::memcmp(keys[i], ids, sizeof(keys[i])) == 0) {
+      *hit = true;
+      return i;
+    }
+    if (age[i] < age[oldest])
+      oldest = i;
+  }
+  // A later gather, kernel or stream wait can still fail.
+  age[oldest] = 0;
+  *hit = false;
+  return oldest;
+}
+
+void EngramMemo::Commit(std::uint32_t slot, const std::uint64_t* ids) {
+  const auto previous = age[slot];
+  if (!previous)
+    std::memcpy(keys[slot], ids, sizeof(keys[slot]));
+  for (auto& rank : age)
+    if (rank > previous)
+      --rank;
+  age[slot] = kSlots;
+}
+
 bool Model::AllocScratch(std::string* error) {
   if (hy4_mmq_init(0) != 0)
     return Fail(error, "hy4: mmq init failed");
@@ -532,6 +559,18 @@ bool Model::AllocScratch(std::string* error) {
                         arena_.get()) ||
       !AllocScratchRows(*decode_scratch_, kVecMax))
     return Fail(error, "hy4: scratch allocation failed");
+  // The prompt always uses hy4_mla_prefill, even for one token. Its decode
+  // workspace stays backed and idle across yields; the actual decode MLA
+  // has separate storage. An unsupported model keeps the uncached path.
+  if (engram_type_ == HY4_TYPE_F8_E4M3 && !engram_exl3_k_ && config_.hc == 4 &&
+      config_.n_embd == 3072 && config_.engram_dim == 96 &&
+      config_.engram_layers.size() == EngramMemo::kModules &&
+      config_.EngramCols() == EngramMemo::kCols &&
+      scratch_->attn_work_floats >= EngramMemo::kFloats &&
+      std::ranges::all_of(config_.engram_layers, [&](auto il) {
+        return weights_.layers[il].engram_kv.type == HY4_TYPE_Q8_0;
+      }))
+    decode_scratch_->engram_memo = std::make_unique<EngramMemo>();
   if (arena_)
     std::fprintf(stderr,
                  "hy4: prompt scratch for %u-row passes, %.2f GiB beyond %u "
@@ -1532,6 +1571,14 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
         std::span(engram_ids).subspan(at, std::size_t{n} * cols),
         s.engram_host + at * engram_row_bytes, !prompt));
   }
+  auto* memo = s.engram_memo.get();
+  if (memo && (n != 1 || parts.size() != 1 || !first.image_copies_.empty() ||
+               !std::all_of(s.engram_valid_host,
+                            s.engram_valid_host + engram_ids.size(),
+                            [](float valid) { return valid == 1.0f; })))
+    memo = nullptr;
+  bool memo_hit = false;
+  const auto memo_slot = memo ? memo->Acquire(engram_ids.data(), &memo_hit) : 0;
   const auto engram_ready = [&](std::uint32_t e) -> hipError_t {
     const auto g0 = std::chrono::steady_clock::now();
     const bool read = m.Engram().Wait(*gathers[e]);
@@ -1649,25 +1696,33 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
       HY4_CHECK(apply_post());
     if (e >= 0) {
       HY4_CHECK(engram_ready(static_cast<std::uint32_t>(e)));
-      const std::uint32_t width = cols * c.engram_dim;
-      if (m.engram_exl3_k_ > 0) {
-        HY4_CHECK(hy4_engram_rows_f32(
-            s.engram_f32_rows, s.engram_valid, l.engram_lookup_norm.f32(),
-            s.engram_normed, n, cols, c.engram_dim, kEngramEps, st));
-      } else if (m.engram_type_ == HY4_TYPE_Q5_0) {
-        HY4_CHECK(hy4_engram_rows_q5_0(
-            s.engram_rows, s.engram_valid, l.engram_lookup_norm.f32(),
-            s.engram_normed, n, cols, c.engram_dim, kEngramEps, st));
-      } else {
-        HY4_CHECK(hy4_engram_rows(s.engram_rows, s.engram_valid,
-                                  l.engram_lookup_norm.f32(), s.engram_normed,
-                                  n, cols, c.engram_dim, kEngramEps, st));
+      float* projected = s.engram_kv;
+      if (memo)
+        projected = m.scratch_->attn_work +
+                    (memo_slot * EngramMemo::kModules + e) * EngramMemo::kWidth;
+      if (!memo_hit) {
+        const std::uint32_t width = cols * c.engram_dim;
+        if (m.engram_exl3_k_ > 0) {
+          HY4_CHECK(hy4_engram_rows_f32(
+              s.engram_f32_rows, s.engram_valid, l.engram_lookup_norm.f32(),
+              s.engram_normed, n, cols, c.engram_dim, kEngramEps, st));
+        } else if (m.engram_type_ == HY4_TYPE_Q5_0) {
+          HY4_CHECK(hy4_engram_rows_q5_0(
+              s.engram_rows, s.engram_valid, l.engram_lookup_norm.f32(),
+              s.engram_normed, n, cols, c.engram_dim, kEngramEps, st));
+        } else {
+          HY4_CHECK(hy4_engram_rows(s.engram_rows, s.engram_valid,
+                                    l.engram_lookup_norm.f32(), s.engram_normed,
+                                    n, cols, c.engram_dim, kEngramEps, st));
+        }
+        if (!MatVec(l.engram_kv, s.engram_normed, projected,
+                    (c.hc + 1) * c.n_embd, width, n, ex, error)) {
+          return false;
+        }
+        HY4_CHECK(hy4_add_bias_rows(projected, l.engram_kv_b.f32(), n, c.hc + 1,
+                                    c.n_embd, st));
       }
-      if (!MatVec(l.engram_kv, s.engram_normed, s.engram_kv, (c.hc + 1) * c.n_embd, width, n, ex, error)) {
-        return false;
-      }
-      HY4_CHECK(hy4_add_bias_rows(s.engram_kv, l.engram_kv_b.f32(), n, c.hc + 1, c.n_embd, st));
-      HY4_CHECK(hy4_engram_apply(s.h, s.engram_kv, l.engram_gate.f32(),
+      HY4_CHECK(hy4_engram_apply(s.h, projected, l.engram_gate.f32(),
                                  l.engram_hc_scale.f32(),
                                  l.engram_pre_gamma.f32(), s.engram_any, n,
                                  c.hc, c.n_embd, kEngramEps, st));
@@ -1908,6 +1963,9 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                     se.chunk_rope_.end());
     se.rope_delta_ = se.chunk_delta_;
   }
+  // All gathers, four projections and the existing final stream sync passed.
+  if (memo)
+    memo->Commit(memo_slot, engram_ids.data());
   return true;
 }
 
