@@ -463,24 +463,22 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
           [&](std::size_t n) { return std::size_t{n} * c.hc * c.n_embd; }) &&
       Dev(&s.post, [&](std::size_t n) { return std::size_t{n} * c.hc; }) &&
       Dev(&s.x,
-          [&](std::size_t n) { return n * std::max(c.n_embd, c.idx_top_k); }) &&
+          [&](std::size_t n) {
+            return n * std::max({c.n_embd, c.idx_top_k, c.q_lora});
+          }) &&
       Dev(&s.cur, [&](std::size_t n) { return std::size_t{n} * c.n_embd; }) &&
       Dev(&s.cur_half,
           [&](std::size_t n) { return std::size_t{n} * c.n_embd; }) &&
-      Dev(&s.y, [&](std::size_t n) { return std::size_t{n} * c.n_embd; }) &&
-      Dev(&s.qr, [&](std::size_t n) { return std::size_t{n} * c.q_lora; }) &&
-      Dev(&s.qr_half,
-          [&](std::size_t n) { return std::size_t{n} * c.q_lora; }) &&
-      Dev(&s.kva, [&](std::size_t n) { return std::size_t{n} * dk; }) &&
-      Dev(&s.ik, [&](std::size_t n) { return std::size_t{n} * c.idx_dim; }) &&
-      Dev(&s.ivg,
-          [&](std::size_t n) { return std::size_t{n} * 2 * c.idx_dim; }) &&
+      Dev(&s.y,
+          [&](std::size_t n) {
+            return n * std::max(c.n_embd, dk + 3 * c.idx_dim + c.idx_heads +
+                                              (c.q_lora + 1) / 2);
+          }) &&
       Dev(&s.iq,
           [&](std::size_t n) {
             return n * std::max<std::size_t>(
                            std::size_t{c.idx_heads} * c.idx_dim, c.n_latent);
           }) &&
-      Dev(&s.iw, [&](std::size_t n) { return std::size_t{n} * c.idx_heads; }) &&
       Dev(&s.ffn_a,
           [&](std::size_t n) {
             return std::max(
@@ -500,8 +498,6 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
       HostAlloc(&s.route_plan_host, plan(n), owned) &&
       Dev(&s.route_w,
           [&](std::size_t n) { return std::size_t{n} * c.n_expert_used; }) &&
-      Dev(&s.shared,
-          [&](std::size_t n) { return std::size_t{n} * c.n_embd; }) &&
       Dev(&s.logits, [&](std::size_t n) {
         return std::min<std::size_t>(n, kVecMax) * c.n_vocab;
       });
@@ -1457,6 +1453,16 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
   // Batched passes also keep cur in binary16 for the FP16 kernels.
   s.batched = n > Model::kVecMax || prompt;
   const bool batched = s.batched;
+  // HC finishes reading y before projection. All these temporaries die
+  // before WO writes y. QR also dies before the selection is put in x;
+  // the shared FFN output is joined before the following HC boundary.
+  s.qr = s.shared = s.x;
+  s.kva = s.y;
+  s.ik = s.kva + std::size_t{n} * (c.kv_lora + c.n_rot);
+  s.ivg = s.ik + std::size_t{n} * c.idx_dim;
+  s.iw = s.ivg + std::size_t{n} * 2 * c.idx_dim;
+  s.qr_half =
+      reinterpret_cast<std::uint16_t*>(s.iw + std::size_t{n} * c.idx_heads);
   for (const Rows& part : rows) {
     part.session->scratch_ = &s;
     if (part.n == 0)
