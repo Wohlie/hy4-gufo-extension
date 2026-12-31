@@ -2421,7 +2421,7 @@ __device__ __forceinline__ float4 Load4(const __half* w) {
   const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
   return make_float4(lo.x, lo.y, hi.x, hi.y);
 }
-template<typename W>
+template<typename W, bool kWide = false>
 __global__ void __launch_bounds__(256)
     SgemmNt(const float* __restrict__ x, const W* __restrict__ w,
             float* __restrict__ y, uint32_t n, uint32_t m, uint32_t k) {
@@ -2435,6 +2435,7 @@ __global__ void __launch_bounds__(256)
   // issued before this step's products.
   const uint32_t lrow = tid / 8, lcol = (tid % 8) * 4;
   float4 xv[2], wv[4];
+  uint4 packed[2];
   const auto load = [&](uint32_t c0) {
 #pragma unroll
     for (uint32_t i = 0; i < 2; ++i) {
@@ -2443,11 +2444,21 @@ __global__ void __launch_bounds__(256)
                                                        c0 + lcol)
                     : make_float4(0.f, 0.f, 0.f, 0.f);
     }
+    if constexpr (kWide) {
+      // Contiguous octets give each lane two aligned BF16 packets.
 #pragma unroll
-    for (uint32_t i = 0; i < 4; ++i) {
-      const uint32_t r = r0 + lrow + 32 * i;
-      wv[i] = r < m ? Load4(w + (uint64_t)r * k + c0 + lcol)
-                    : make_float4(0.f, 0.f, 0.f, 0.f);
+      for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t r = r0 + tid / 4 + 64 * i;
+        packed[i] = *reinterpret_cast<const uint4*>(w + (uint64_t)r * k + c0 +
+                                                    8 * (tid % 4));
+      }
+    } else {
+#pragma unroll
+      for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t r = r0 + lrow + 32 * i;
+        wv[i] = r < m ? Load4(w + (uint64_t)r * k + c0 + lcol)
+                      : make_float4(0.f, 0.f, 0.f, 0.f);
+      }
     }
   };
   float acc[4][8] = {};
@@ -2460,12 +2471,27 @@ __global__ void __launch_bounds__(256)
       xs[lcol + 2][lrow + 32 * i] = xv[i].z;
       xs[lcol + 3][lrow + 32 * i] = xv[i].w;
     }
+    if constexpr (kWide) {
 #pragma unroll
-    for (uint32_t i = 0; i < 4; ++i) {
-      ws[lcol][lrow + 32 * i] = wv[i].x;
-      ws[lcol + 1][lrow + 32 * i] = wv[i].y;
-      ws[lcol + 2][lrow + 32 * i] = wv[i].z;
-      ws[lcol + 3][lrow + 32 * i] = wv[i].w;
+      for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t r = tid / 4 + 64 * i;
+        const uint4 data = packed[i];
+        const uint32_t words[] = {data.x, data.y, data.z, data.w};
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          const uint32_t c = 8 * (tid % 4) + 2 * j;
+          ws[c][r] = __uint_as_float(words[j] << 16);
+          ws[c + 1][r] = __uint_as_float(words[j] & 0xffff0000u);
+        }
+      }
+    } else {
+#pragma unroll
+      for (uint32_t i = 0; i < 4; ++i) {
+        ws[lcol][lrow + 32 * i] = wv[i].x;
+        ws[lcol + 1][lrow + 32 * i] = wv[i].y;
+        ws[lcol + 2][lrow + 32 * i] = wv[i].z;
+        ws[lcol + 3][lrow + 32 * i] = wv[i].w;
+      }
     }
     __syncthreads();
     if (c0 + kSgK < k)
@@ -4946,9 +4972,11 @@ int hy4_sgemm_nt_bf16(const float* x, const uint16_t* w, float* y, uint32_t n,
     return 0;
   if (k % kSgK != 0)
     return 1;
-  SgemmNt<uint16_t>
-      <<<dim3((m + kSgRows - 1) / kSgRows, (n + kSgTok - 1) / kSgTok), 256, 0,
-         stream>>>(x, w, y, n, m, k);
+  const dim3 grid((m + kSgRows - 1) / kSgRows, (n + kSgTok - 1) / kSgTok);
+  if (m == 512 && k == 3072 && (uintptr_t)w % 16 == 0)
+    SgemmNt<uint16_t, true><<<grid, 256, 0, stream>>>(x, w, y, n, m, k);
+  else
+    SgemmNt<uint16_t><<<grid, 256, 0, stream>>>(x, w, y, n, m, k);
   return Status();
 }
 
