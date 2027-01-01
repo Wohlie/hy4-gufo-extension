@@ -2104,8 +2104,8 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
   // q_rope rotation directly into the tail copy.
   auto* qh = reinterpret_cast<std::uint16_t*>(s.qfull);
   if (batched) {
-    HY4_CHECK(hy4_mla_absorb_rope(l.wk_b.data, s.q, s.rope, hw, base, qh,
-                                  n, heads, nope, c.n_rot, c.kv_lora, st));
+    HY4_CHECK(hy4_mla_absorb_rope(l.wk_b.data, s.q, s.rope, hw, base, qh, n,
+                                  heads, nope, c.n_rot, c.kv_lora, st));
   } else {
     HY4_CHECK(hy4_gemv_q8_0_grouped(l.wk_b.data, s.q, s.qfull, c.kv_lora, nope, heads, n,
                                     std::uint64_t{heads} * c.head_k, c.head_k, std::uint64_t{heads} * dk, dk, st));
@@ -2218,8 +2218,8 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
         HY4_CHECK(hipStreamWaitEvent(st, m.side_done_, 0));
         gate_guard.active = false;
         HY4_CHECK(hy4_sigmoid_mul(s.attv, gate, heads * c.head_v, st));
-      } else if (!MatVecGate(l.attn_gate, s.cur, s.gate, s.attv, heads * c.head_v,
-                             c.n_embd, n, ex, error)) {
+      } else if (!MatVecGate(l.attn_gate, s.cur, s.gate, s.attv,
+                             heads * c.head_v, c.n_embd, n, ex, error)) {
         return false;
       }
       if (!MatVec(l.wo, s.attv, s.y, c.n_embd, heads * c.head_v, n, ex, error))

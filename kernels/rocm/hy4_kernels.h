@@ -224,11 +224,10 @@ int hy4_mla_absorb(const void* wk_b, const float* q, uint16_t* out, uint32_t n,
 
 /* Same as hy4_mla_absorb, fusing interleaved 3D M-RoPE on the n_rot tail of q
  * into the binary16 copy (avoids a separate Rope pass over q). */
-int hy4_mla_absorb_rope(const void* wk_b, const float* q,
-                        const int32_t* pos, const int32_t* pos_hw, float base,
-                        uint16_t* out, uint32_t n, uint32_t heads,
-                        uint32_t nope, uint32_t n_rot, uint32_t kv_lora,
-                        hipStream_t stream);
+int hy4_mla_absorb_rope(const void* wk_b, const float* q, const int32_t* pos,
+                        const int32_t* pos_hw, float base, uint16_t* out,
+                        uint32_t n, uint32_t heads, uint32_t nope,
+                        uint32_t n_rot, uint32_t kv_lora, hipStream_t stream);
 
 /* Rotates consecutive pairs (rope type NORM) of the last n_rot values of
  * each of `heads` rows per token: row (t, h) starts at x + t * tok_stride +

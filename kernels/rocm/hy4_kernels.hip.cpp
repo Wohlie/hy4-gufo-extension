@@ -4910,11 +4910,10 @@ int hy4_mla_absorb(const void* wk_b, const float* q, uint16_t* out, uint32_t n,
   return Status();
 }
 
-int hy4_mla_absorb_rope(const void* wk_b, const float* q,
-                        const int32_t* pos, const int32_t* pos_hw, float base,
-                        uint16_t* out, uint32_t n, uint32_t heads,
-                        uint32_t nope, uint32_t n_rot, uint32_t kv_lora,
-                        hipStream_t stream) {
+int hy4_mla_absorb_rope(const void* wk_b, const float* q, const int32_t* pos,
+                        const int32_t* pos_hw, float base, uint16_t* out,
+                        uint32_t n, uint32_t heads, uint32_t nope,
+                        uint32_t n_rot, uint32_t kv_lora, hipStream_t stream) {
   if (kv_lora != kAbsOut || nope % 32 != 0 || nope == 0 || nope > kAbsMaxK ||
       n_rot % 8 != 0 || n_rot > 128 || !pos ||
       (pos_hw != nullptr && n_rot != 64))
