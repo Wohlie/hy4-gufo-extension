@@ -742,9 +742,8 @@ public:
       std::string error;
       Session* session = &plan.hy4->session();
       const std::span<const std::int32_t> tokens(plan.tokens);
-      const bool host_logits = plan.work.config().logprobs.has_value();
       if (!Session::DecodeBatch(std::span(&session, 1), std::span(&tokens, 1),
-                                &error, host_logits))
+                                &error, EagerVerifyLogits(plan.work)))
         throw std::runtime_error("Hy4 decode failed: " + error);
       plan.t2 = std::chrono::steady_clock::now();
     }
@@ -841,8 +840,7 @@ public:
       }
       std::string error;
       const bool host_logits =
-          group.size() == 1 &&
-          plans[group.front()]->work.config().logprobs.has_value();
+          group.size() == 1 && EagerVerifyLogits(plans[group.front()]->work);
       const bool ok =
           Session::DecodeBatch(sessions, tokens, &error, host_logits);
       const auto t2 = std::chrono::steady_clock::now();
@@ -1047,6 +1045,12 @@ private:
   static bool DrawsWithGumbel(const sampling::SamplerState& sampler) {
     const auto& cfg = sampler.config();
     return cfg.temperature > 0.0f && !cfg.penalties_enabled();
+  }
+
+  // Reporting logprobs must not switch a seeded draw from the screened
+  // device candidates to the full host vocabulary. Download after the draw.
+  static bool EagerVerifyLogits(const sampling::SamplerState& sampler) {
+    return sampler.config().logprobs.has_value() && !DrawsWithGumbel(sampler);
   }
 
   // The uniforms the plan's sampler will draw after its anchor, one per draft.
