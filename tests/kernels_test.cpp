@@ -576,7 +576,7 @@ void TestGemv() {
       int32_t* dhw = Device(pos_hw);
       for (const int32_t* hw_ptr :
            {(const int32_t*)nullptr, (const int32_t*)dhw}) {
-        float* dq_sep = daq;
+        float* dq_sep = Device(aq);
         uint16_t* out_sep = Device(std::vector<uint16_t>(nt * heads * row));
         uint16_t* out_fus = Device(std::vector<uint16_t>(nt * heads * row));
         Expect(
